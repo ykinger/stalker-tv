@@ -44,6 +44,21 @@ data class PlaybackSource(
     val uri: String,
     val label: String,
     val headers: Map<String, String> = emptyMap(),
+    val subtitles: List<SubtitleTrack> = emptyList(),
+    val audioTracks: List<AudioTrack> = emptyList(),
+)
+
+data class SubtitleTrack(
+    val uri: String,
+    val mimeType: String,
+    val label: String? = null,
+    val language: String? = null,
+)
+
+data class AudioTrack(
+    val uri: String,
+    val label: String? = null,
+    val language: String? = null,
 )
 
 sealed interface ProviderResult<out T> {

@@ -6,15 +6,23 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.media3.common.Player
+import androidx.media3.common.C
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.DefaultTimeBar
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.ykinger.stalkertv.core.PlaybackSource
+import com.ykinger.stalkertv.core.SubtitleTrack
+import com.ykinger.stalkertv.core.AudioTrack
 import com.ykinger.stalkertv.ui.SamplePlayer
 import com.ykinger.stalkertv.ui.EpisodePlayback
 import com.ykinger.stalkertv.ui.EpisodeQueue
+import com.ykinger.stalkertv.ui.playbackMediaItem
+import com.ykinger.stalkertv.ui.playbackMediaSource
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
@@ -25,6 +33,54 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlayerRemoteTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun mediaItemsKeepExternalSubtitlesForMoviesAndQueuedEpisodes() {
+        val source = PlaybackSource("https://example.test/movie.m3u8", "Movie",
+            subtitles = listOf(
+                SubtitleTrack("https://example.test/en.vtt", "text/vtt", "English", "en"),
+                SubtitleTrack("https://example.test/fr.srt", "application/x-subrip", "French", "fr")))
+        val movie = playbackMediaItem(source)
+        val episode = playbackMediaItem(source, "episode:1")
+        assertEquals("episode:1", episode.mediaId)
+        assertEquals(movie.localConfiguration!!.subtitleConfigurations,
+            episode.localConfiguration!!.subtitleConfigurations)
+        val tracks = movie.localConfiguration!!.subtitleConfigurations
+        assertEquals(2, tracks.size)
+        assertEquals("English", tracks[0].label)
+        assertEquals("fr", tracks[1].language)
+        assertEquals(C.SELECTION_FLAG_DEFAULT, tracks[0].selectionFlags)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun separateAudioTracksMergeIntoMovieAndEpisodeMediaSources() {
+        val source = PlaybackSource("https://example.test/movie.m3u8", "Movie",
+            audioTracks = listOf(AudioTrack("https://example.test/fr.m4a", "French", "fr")))
+        val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(compose.activity))
+        val movie = playbackMediaSource(source, source.uri, factory)
+        val episode = playbackMediaSource(source, "episode:1", factory)
+        assertTrue(movie is MergingMediaSource)
+        assertTrue(episode is MergingMediaSource)
+        assertEquals("episode:1", episode.mediaItem.mediaId)
+    }
+
+    @Test fun mergedAudioBecomesSelectableWhenPlaybackStarts() {
+        val sample = "asset:///big_buck_bunny_sample.mp4"
+        // Reuse the sample's audio for a deterministic, network-free merge test.
+        val source = PlaybackSource(sample, "Sample",
+            audioTracks = listOf(AudioTrack(sample, "Alternative", "en")))
+        compose.activity.runOnUiThread {
+            compose.activity.setContent { SamplePlayer(source) {} }
+        }
+        compose.waitUntil(30_000) {
+            var ready = false
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val player = compose.activity.findViewById<PlayerView>(R.id.sample_player)?.player
+                ready = player?.playbackState == Player.STATE_READY &&
+                    player.currentTracks.groups.count { it.type == C.TRACK_TYPE_AUDIO } >= 2
+            }
+            ready
+        }
+    }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test fun vodVideoUsesFullScreenWithoutTitleOrStatusBar() {

@@ -27,6 +27,10 @@ import com.ykinger.stalkertv.ui.portalProfileQuery
 import com.ykinger.stalkertv.ui.encodePortalProfiles
 import com.ykinger.stalkertv.ui.decodePortalProfiles
 import com.ykinger.stalkertv.ui.playlistStorageKey
+import com.ykinger.stalkertv.ui.portalSubtitles
+import com.ykinger.stalkertv.ui.subtitlesForDetail
+import com.ykinger.stalkertv.ui.portalAudioTracks
+import com.ykinger.stalkertv.ui.audioTracksForDetail
 import com.ykinger.stalkertv.ui.capturedHeaders
 import com.ykinger.stalkertv.core.ContentKind
 import com.ykinger.stalkertv.core.Category
@@ -433,6 +437,42 @@ class PortalClientTest {
         assertEquals(null, playbackAddress("http://user:secret@example.test/media/123.m3u8", base))
     }
 
+    @Test fun subtitleMetadataAcceptsSupportedFilesAndRejectsUnsafeOrUnrelatedLinks() {
+        val host = "https://example.test/server/load.php"
+        val metadata = JSONObject("""{"en":"/captions/movie.srt?token=abc",
+            "fr":{"url":"https://cdn.example.test/fr.vtt","label":"French","lang":"fr"},
+            "bad":{"url":"http://example.test/unsafe.vtt"},
+            "unknown":{"url":"/captions/video.mp4"}}""")
+        val tracks = portalSubtitles(metadata, host)
+        assertEquals(listOf("https://example.test/captions/movie.srt?token=abc",
+            "https://cdn.example.test/fr.vtt"), tracks.map { it.uri })
+        assertEquals(listOf("application/x-subrip", "text/vtt"), tracks.map { it.mimeType })
+        assertEquals(listOf("en", "fr"), tracks.map { it.language })
+        assertEquals(emptyList<Any>(), portalSubtitles("invalid", host))
+        val detail = JSONObject("""{"data":[
+            {"id":"1","video_id":"101","is_file":1,"subtitles":[{"url":"/one.srt"}]},
+            {"id":"2","video_id":"102","is_file":1,"subtitles":[{"url":"/other.srt"}]}]}""")
+        assertEquals(listOf("https://example.test/one.srt"),
+            subtitlesForDetail(detail, host, "101", movie = true).map { it.uri })
+    }
+
+    @Test fun audioMetadataKeepsPlayableExternalTracksWithoutTreatingEmbeddedIdsAsUrls() {
+        val host = "https://example.test/server/load.php"
+        val tracks = portalAudioTracks(JSONObject("""{"en":"/audio/en.m4a",
+            "fr":{"url":"https://cdn.example.test/fr.mp3","lang":"fr","label":"French"},
+            "embedded":{"id":"2","lang":"de"},
+            "unsafe":{"url":"http://example.test/unsafe.mp3"},
+            "video":{"url":"/video/movie.mp4"}}"""), host)
+        assertEquals(listOf("https://example.test/audio/en.m4a",
+            "https://cdn.example.test/fr.mp3"), tracks.map { it.uri })
+        assertEquals(listOf("en", "fr"), tracks.map { it.language })
+        val detail = JSONObject("""{"data":[
+            {"id":"1","video_id":"101","is_file":1,"audio_tracks":[{"url":"/one.aac"}]},
+            {"id":"2","video_id":"102","is_file":1,"audio_tracks":[{"url":"/other.aac"}]}]}""")
+        assertEquals(listOf("https://example.test/one.aac"),
+            audioTracksForDetail(detail, host, "101", movie = true).map { it.uri })
+    }
+
     @Test fun portalErrorsAreCategorizedWithoutReturningTheirText() {
         assertEquals("notFound", portalErrorKind("Media not found: private details"))
         assertEquals("access", portalErrorKind("Access denied for device"))
@@ -445,14 +485,18 @@ class PortalClientTest {
         server.start()
         try {
             server.enqueue(MockResponse().setBody("""{"js":[{"id":"*","title":"All"}]}"""))
-            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"101","name":"Movie","cmd":"/media/101.mpg","path":"storage/101.mpg"},{"id":"102","name":"Other Movie","cmd":"/media/102.mpg"}],"total_items":2}}"""))
-            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"501","video_id":"101","is_file":1,"url":"https://cdn.example.test/other.m3u8","cmd":"https://cdn.example.test/other.m3u8","path":"storage/other.mpg"}],"total_items":1}}"""))
-            server.enqueue(MockResponse().setBody("""{"js":{"cmd":"https://cdn.example.test/101.m3u8"}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"101","name":"Movie","cmd":"/media/101.mpg","path":"storage/101.mpg","subtitles":["https://cdn.example.test/de.vtt"],"audio_tracks":[{"url":"https://cdn.example.test/de.aac"}]},{"id":"102","name":"Other Movie","cmd":"/media/102.mpg"}],"total_items":2}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"501","video_id":"101","is_file":1,"url":"https://cdn.example.test/other.m3u8","cmd":"https://cdn.example.test/other.m3u8","path":"storage/other.mpg","subtitles":[{"url":"/en.vtt","lang":"en","label":"English"}],"audio_tracks":[{"url":"/en.mp3"}]}],"total_items":1}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"cmd":"https://cdn.example.test/101.m3u8","subtitles":[{"url":"/fr.srt","lang":"fr","label":"French"}],"audio_tracks":[{"url":"/fr.m4a"}]}}"""))
             val profile = PortalProfile("", server.url("/server/load.php").toString(), "00:1A:79:00:00:01")
             val repository = StalkerContentRepository(profile, session(profile, "demo-token"))
             val movie = (repository.loadPage(ContentKind.MOVIE, null, 1) as ProviderResult.Success).value.titles.first()
             val source = (repository.resolve(movie.id) as ProviderResult.Success).value
             assertEquals("https://cdn.example.test/101.m3u8", source.uri)
+            assertEquals(listOf("https://cdn.example.test/fr.srt", server.url("/en.vtt").toString(),
+                "https://cdn.example.test/de.vtt"), source.subtitles.map { it.uri })
+            assertEquals(listOf("https://cdn.example.test/fr.m4a", server.url("/en.mp3").toString(),
+                "https://cdn.example.test/de.aac"), source.audioTracks.map { it.uri })
             assertEquals(mapOf("User-Agent" to "Lavf53.32.100", "Connection" to "Keep-Alive",
                 "Accept-Encoding" to "gzip"), source.headers)
             assertEquals(null, source.headers["Authorization"])
@@ -660,16 +704,20 @@ class PortalClientTest {
             server.enqueue(MockResponse().setBody("""{"js":[{"id":"*","title":"All"}]}"""))
             server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"201","name":"Show","is_series":1}],"total_items":1}}"""))
             server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"301","name":"Season","is_season":true}],"total_items":1}}"""))
-            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"401","series_number":"6","name":"Episode"}],"total_items":1}}"""))
-            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"501","video_id":"201","is_file":true,"cmd":"selected-command"}]}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"401","series_number":"6","name":"Episode","subtitles":[{"url":"/episode-es.vtt","lang":"es"}],"audio_tracks":[{"url":"/episode-es.m4a","lang":"es"}]}],"total_items":1}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"501","video_id":"201","is_file":true,"cmd":"selected-command","subtitles":[{"url":"/episode-en.srt","lang":"en"}],"audio_tracks":[{"url":"/episode-en.mp3","lang":"en"}]}]}}"""))
             server.enqueue(MockResponse().setBody("""{"js":{"cmd":"http://example.test/stream.m3u8"}}"""))
             val profile = PortalProfile("", server.url("/server/load.php").toString(), "00:1A:79:00:00:01")
             val repository = StalkerContentRepository(profile, session(profile, "demo-token"))
             val show = (repository.loadPage(ContentKind.SERIES, null, 1) as ProviderResult.Success).value.titles.single()
             val season = (repository.seasons(show.id) as ProviderResult.Success).value.single()
             val episode = (repository.episodes(show.id, season.id, 1) as ProviderResult.Success).value.episodes.single()
-            assertEquals("http://example.test/stream.m3u8",
-                (repository.resolve(episode.id) as ProviderResult.Success).value.uri)
+            val source = (repository.resolve(episode.id) as ProviderResult.Success).value
+            assertEquals("http://example.test/stream.m3u8", source.uri)
+            assertEquals(listOf(server.url("/episode-en.srt").toString(),
+                server.url("/episode-es.vtt").toString()), source.subtitles.map { it.uri })
+            assertEquals(listOf(server.url("/episode-en.mp3").toString(),
+                server.url("/episode-es.m4a").toString()), source.audioTracks.map { it.uri })
             repeat(4) { server.takeRequest() }
             val detail = server.takeRequest().requestUrl!!
             assertEquals("201", detail.queryParameter("movie_id"))

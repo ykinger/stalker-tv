@@ -2,6 +2,7 @@ package com.ykinger.stalkertv.ui
 
 import android.util.Log
 import android.content.Context
+import android.net.Uri
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
@@ -29,6 +31,8 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.DefaultTimeBar
 import androidx.tv.material3.Button
@@ -44,6 +48,28 @@ data class EpisodePlayback(val id: String, val source: PlaybackSource)
 data class EpisodeQueue(val currentId: String, val previous: EpisodePlayback? = null,
     val next: EpisodePlayback? = null)
 
+internal fun playbackMediaItem(source: PlaybackSource, id: String = source.uri): MediaItem =
+    MediaItem.Builder().setUri(source.uri).setMediaId(id)
+        .setSubtitleConfigurations(source.subtitles.mapIndexed { index, track ->
+            MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.uri))
+                .setMimeType(track.mimeType)
+                .setLanguage(track.language)
+                .setLabel(track.label)
+                .setSelectionFlags(if (index == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                .build()
+        }).build()
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+internal fun playbackMediaSource(source: PlaybackSource, id: String,
+    factory: DefaultMediaSourceFactory): MediaSource {
+    val video = factory.createMediaSource(playbackMediaItem(source, id))
+    if (source.audioTracks.isEmpty()) return video
+    val audio = source.audioTracks.map { track ->
+        factory.createMediaSource(MediaItem.fromUri(track.uri))
+    }
+    return MergingMediaSource(true, true, *(listOf(video) + audio).toTypedArray())
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
@@ -56,12 +82,15 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
     var error by remember(source) { mutableStateOf(false) }
     var resumePlayback by remember(source) { mutableStateOf(true) }
     val headersByUri = remember(context, source) {
-        ConcurrentHashMap<String, Map<String, String>>().apply { put(source.uri, source.headers) }
+        ConcurrentHashMap<String, Map<String, String>>().apply {
+            put(source.uri, source.headers)
+            source.subtitles.forEach { put(it.uri, source.headers) }
+            source.audioTracks.forEach { put(it.uri, source.headers) }
+        }
     }
     val activeHeaders = remember(context, source) { AtomicReference(source.headers) }
     val initialEpisodeId = remember(context, source) { episodeId }
-    val player =
-        remember(context, source) {
+    val mediaSourceFactory = remember(context, source) {
             val http = DefaultHttpDataSource.Factory()
             val streamHttp = ResolvingDataSource.Factory(http, ResolvingDataSource.Resolver { spec ->
                 // A playlist can contain links with different portal media headers.
@@ -74,10 +103,15 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                     builder.setFlags(spec.flags or DataSpec.FLAG_ALLOW_GZIP)
                 builder.build()
             })
-            val mediaSource = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, streamHttp))
-            ExoPlayer.Builder(context).setMediaSourceFactory(mediaSource).build().apply {
-                setMediaItem(MediaItem.Builder().setUri(source.uri)
-                    .setMediaId(initialEpisodeId ?: source.uri).build())
+            DefaultMediaSourceFactory(DefaultDataSource.Factory(context, streamHttp))
+    }
+    val player =
+        remember(context, source) {
+            ExoPlayer.Builder(context).setMediaSourceFactory(mediaSourceFactory).build().apply {
+                if (source.audioTracks.isEmpty())
+                    setMediaItem(playbackMediaItem(source, initialEpisodeId ?: source.uri))
+                else setMediaSource(playbackMediaSource(source, initialEpisodeId ?: source.uri,
+                    mediaSourceFactory))
                 prepare()
             }
         }
@@ -90,13 +124,21 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
         val index = player.currentMediaItemIndex
         queue.previous?.let { headersByUri[it.source.uri] = it.source.headers }
         queue.next?.let { headersByUri[it.source.uri] = it.source.headers }
+        listOfNotNull(queue.previous, queue.next).forEach { episode ->
+            episode.source.subtitles.forEach { headersByUri[it.uri] = episode.source.headers }
+            episode.source.audioTracks.forEach { headersByUri[it.uri] = episode.source.headers }
+        }
         if (index + 1 < player.mediaItemCount) player.removeMediaItems(index + 1, player.mediaItemCount)
         if (index > 0) player.removeMediaItems(0, index)
         queue.previous?.let {
-            player.addMediaItem(0, MediaItem.Builder().setMediaId(it.id).setUri(it.source.uri).build())
+            if (it.source.audioTracks.isEmpty())
+                player.addMediaItem(0, playbackMediaItem(it.source, it.id))
+            else player.addMediaSource(0, playbackMediaSource(it.source, it.id, mediaSourceFactory))
         }
         queue.next?.let {
-            player.addMediaItem(MediaItem.Builder().setMediaId(it.id).setUri(it.source.uri).build())
+            if (it.source.audioTracks.isEmpty())
+                player.addMediaItem(playbackMediaItem(it.source, it.id))
+            else player.addMediaSource(playbackMediaSource(it.source, it.id, mediaSourceFactory))
         }
         check(player.currentMediaItem?.mediaId == current.mediaId)
     }
@@ -257,12 +299,12 @@ private class RemotePlayerView(context: Context, private val live: Boolean) : Pl
         super.onAttachedToWindow()
         player?.addListener(episodeButtonListener)
         if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) viewTreeObserver.addOnGlobalFocusChangeListener(focusLogger)
+        setShowSubtitleButton(true)
         if (live) {
             setShowRewindButton(false)
             setShowFastForwardButton(false)
             setShowPreviousButton(false)
             setShowNextButton(false)
-            setShowSubtitleButton(false)
             listOf(androidx.media3.ui.R.id.exo_time, androidx.media3.ui.R.id.exo_progress,
                 androidx.media3.ui.R.id.exo_progress_placeholder,
                 androidx.media3.ui.R.id.exo_center_controls,

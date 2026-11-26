@@ -40,6 +40,8 @@ internal class StalkerContentRepository(
 
     private var titles = emptyList<Title>()
     private var commands = emptyMap<String, String>()
+    private var subtitles = emptyMap<String, List<SubtitleTrack>>()
+    private var audioTracks = emptyMap<String, List<AudioTrack>>()
     private var episodeParents = emptyMap<String, EpisodeReference>()
     private val channelIndex: List<ChannelIndexEntry> = initialChannelIndex.orEmpty()
     override fun navigationChannels(categoryId: String?): List<Title> =
@@ -213,15 +215,20 @@ internal class StalkerContentRepository(
             val title = Title(id, row.optString("name").ifBlank { "Title $rawId" }, itemKind, itemCategory,
                 row.optString("description").ifBlank { null }, artwork,
                 row.optString("year").toIntOrNull())
-            title to command
+            Triple(title, command, row)
         }
         // All VOD categories are kind-specific, but an unfiltered All page is
         // mixed. Only the latter needs the requested kind applied locally.
         val visible = if (kindHint == null || kindHint == ContentKind.CHANNEL || categoryId != null) parsed else
             parsed.filter { it.first.kind == kindHint }
         titlesMutex.withLock {
-            visible.forEach { (title, command) ->
+            visible.forEach { (title, command, row) ->
                 if (command != null) commands = commands + (title.id to command)
+                val tracks = portalSubtitles(row.opt("subtitles"), profile.host) +
+                    portalSubtitles(row.opt("subtitle"), profile.host)
+                if (tracks.isNotEmpty()) subtitles = subtitles + (title.id to tracks.distinctBy { it.uri })
+                val audio = portalAudioTracks(row.opt("audio_tracks"), profile.host)
+                if (audio.isNotEmpty()) audioTracks = audioTracks + (title.id to audio)
             }
             titles = (titles + visible.map { it.first }).distinctBy { it.id }
         }
@@ -230,6 +237,8 @@ internal class StalkerContentRepository(
 
     override suspend fun resolve(id: String): ProviderResult<PlaybackSource> = safely("playback.resolve") {
         val episodeReference = episodeParents[id]
+        var detailSubtitles = emptyList<SubtitleTrack>()
+        var detailAudioTracks = emptyList<AudioTrack>()
         // A distinct episode command is safest; shared commands require the
         // selected episode's filtered detail page instead.
         val catalogueCommand = if (id.startsWith("episode:")) {
@@ -245,6 +254,12 @@ internal class StalkerContentRepository(
                         "&season_id=${URLEncoder.encode(seasonId, "UTF-8")}" +
                         "&episode_id=${URLEncoder.encode(episodeId, "UTF-8")}")
                 val detailCommand = movieFileLinkCommand(detail, seriesId)
+                detailSubtitles = (subtitlesForDetail(detail, profile.host, episodeId) +
+                    subtitlesForDetail(detail, profile.host, seriesId, movie = true))
+                    .distinctBy { it.uri }
+                detailAudioTracks = (audioTracksForDetail(detail, profile.host, episodeId) +
+                    audioTracksForDetail(detail, profile.host, seriesId, movie = true))
+                    .distinctBy { it.uri }
                 if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG,
                     "stage=vod.episode_detail rows=${(detail as? JSONObject)?.optJSONArray("data")?.length() ?: -1} " +
                         "commandFound=${detailCommand != null}")
@@ -273,6 +288,8 @@ internal class StalkerContentRepository(
                 "stage=vod.movie_detail request=selectedMovie action=get_ordered_list")
             val detail = session.request(
                 "type=vod&action=get_ordered_list&movie_id=${URLEncoder.encode(movieId, "UTF-8")}")
+            detailSubtitles = subtitlesForDetail(detail, profile.host, movieId, movie = true)
+            detailAudioTracks = audioTracksForDetail(detail, profile.host, movieId, movie = true)
             movieFileLinkCommand(detail, movieId).also {
                 if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG,
                     "stage=vod.movie_detail fileCommandFound=${it != null}")
@@ -325,9 +342,14 @@ internal class StalkerContentRepository(
         if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG, "stage=playback.resolve link=accepted type=$type")
         // The working movie player sends no portal token, MAC cookie or Referer
         // to the media host. Only its observed media identity is used here.
+        val tracks = (portalSubtitles(result.opt("subtitles"), url) +
+            portalSubtitles(result.opt("subtitle"), url) +
+            detailSubtitles + subtitles[id].orEmpty()).distinctBy { it.uri }
+        val audio = (portalAudioTracks(result.opt("audio_tracks"), url) +
+            detailAudioTracks + audioTracks[id].orEmpty()).distinctBy { it.uri }
         ProviderResult.Success(PlaybackSource(url, displayName(id),
             if (movieLinkOptions) mapOf("User-Agent" to "Lavf53.32.100", "Connection" to "Keep-Alive",
-                "Accept-Encoding" to "gzip") else emptyMap()))
+                "Accept-Encoding" to "gzip") else emptyMap(), tracks, audio))
     }
 
     override suspend fun details(id: String): ProviderResult<Title> {
@@ -393,6 +415,11 @@ internal class StalkerContentRepository(
                 episodeParents = episodeParents + (id to EpisodeReference(
                     seriesId.removePrefix("series:"), seasonId, rawEpisode, seriesNumber, command,
                     row.optInt("episode_number", row.optInt("series_number", 0)).takeIf { it > 0 }))
+                val tracks = portalSubtitles(row.opt("subtitles"), profile.host) +
+                    portalSubtitles(row.opt("subtitle"), profile.host)
+                if (tracks.isNotEmpty()) subtitles = subtitles + (id to tracks.distinctBy { it.uri })
+                val audio = portalAudioTracks(row.opt("audio_tracks"), profile.host)
+                if (audio.isNotEmpty()) audioTracks = audioTracks + (id to audio)
                 val artwork = listOf("pic", "screenshot_uri").firstNotNullOfOrNull { field ->
                     row.optString(field).takeUnless { it.isBlank() || it in setOf("null", "0", "false") }
                         ?.let { posterAddress(profile.host, it) }
@@ -439,6 +466,128 @@ internal fun movieFileLinkCommand(detail: Any?, movieId: String): String? {
         row.optString("id").takeIf { it.matches(Regex("[0-9]{1,20}")) }
     }.distinct()
     return files.singleOrNull()?.let { "/media/file_$it.mpg" }
+}
+
+/** Only attach subtitle files with a format Media3 can decode. Never treat video links as subtitles. */
+internal fun portalSubtitles(value: Any?, apiHost: String): List<SubtitleTrack> {
+    fun mime(format: String): String? = when (format.lowercase(Locale.ROOT).trimStart('.')) {
+        "srt", "subrip", "application/x-subrip" -> "application/x-subrip"
+        "vtt", "webvtt", "text/vtt" -> "text/vtt"
+        "ssa", "ass", "text/x-ssa" -> "text/x-ssa"
+        "ttml", "xml", "application/ttml+xml" -> "application/ttml+xml"
+        else -> null
+    }
+    val tracks = mutableListOf<SubtitleTrack>()
+    fun parse(raw: Any?, hint: String? = null) {
+        if (tracks.size >= 32) return
+        when (raw) {
+            is JSONArray -> for (i in 0 until minOf(raw.length(), 32)) parse(raw.opt(i), hint)
+            is JSONObject -> {
+                val address = listOf("url", "src", "path", "file", "link")
+                    .firstNotNullOfOrNull { raw.optString(it).takeUnless { url ->
+                        url.isBlank() || url == "null"
+                    } }
+                if (address == null) {
+                    raw.keys().forEach { key -> parse(raw.opt(key), key) }
+                } else {
+                    val uri = posterAddress(apiHost, address) ?: return
+                    val extension = try { URI(uri).path.substringAfterLast('.', "") } catch (_: Exception) { "" }
+                    val type = mime(raw.optString("format")) ?: mime(raw.optString("type")) ?: mime(extension)
+                        ?: return
+                    val language = listOf("language", "lang", "iso_639_1").firstNotNullOfOrNull {
+                        raw.optString(it).takeIf { text -> text.isNotBlank() && text != "null" }
+                    } ?: hint?.takeIf { it.matches(Regex("[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?")) }
+                    val label = listOf("label", "name", "title").firstNotNullOfOrNull {
+                        raw.optString(it).takeIf { text -> text.isNotBlank() && text != "null" }
+                    } ?: hint
+                    tracks += SubtitleTrack(uri, type, label?.take(80), language?.take(16))
+                }
+            }
+            is String -> {
+                val text = raw.trim()
+                if (text.startsWith("[") || text.startsWith("{")) {
+                    try { parse(if (text.startsWith("[")) JSONArray(text) else JSONObject(text), hint) }
+                    catch (_: Exception) { }
+                } else {
+                    val uri = posterAddress(apiHost, text) ?: return
+                    val type = mime(try { URI(uri).path.substringAfterLast('.', "") }
+                        catch (_: Exception) { "" }) ?: return
+                    tracks += SubtitleTrack(uri, type, hint, hint?.takeIf {
+                        it.matches(Regex("[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?"))
+                    })
+                }
+            }
+        }
+    }
+    parse(value)
+    return tracks.distinctBy { it.uri }
+}
+
+/** Prefer the selected file/episode's tracks to unrelated rows in a detail response. */
+internal fun subtitlesForDetail(detail: Any?, apiHost: String, id: String,
+    movie: Boolean = false): List<SubtitleTrack> {
+    val result = detail as? JSONObject ?: return emptyList()
+    val rows = result.optJSONArray("data")
+    val selected = (0 until (rows?.length() ?: 0)).mapNotNull { rows?.optJSONObject(it) }
+        .filter { row -> if (movie) row.optString("video_id") == id && (row.optInt("is_file") == 1 ||
+            row.optBoolean("is_file")) else row.optString("id") == id }
+    return (selected.flatMap { row ->
+        portalSubtitles(row.opt("subtitles"), apiHost) + portalSubtitles(row.opt("subtitle"), apiHost)
+    } + portalSubtitles(result.opt("subtitles"), apiHost) +
+        portalSubtitles(result.opt("subtitle"), apiHost)).distinctBy { it.uri }
+}
+
+/** External audio needs a playable URL; metadata for embedded tracks is handled by Media3. */
+internal fun portalAudioTracks(value: Any?, apiHost: String): List<AudioTrack> {
+    val tracks = mutableListOf<AudioTrack>()
+    fun parse(raw: Any?, hint: String? = null) {
+        if (tracks.size >= 16) return
+        when (raw) {
+            is JSONArray -> for (i in 0 until minOf(raw.length(), 16)) parse(raw.opt(i), hint)
+            is JSONObject -> {
+                val address = listOf("url", "src", "path", "file", "link")
+                    .firstNotNullOfOrNull { raw.optString(it).takeIf { text ->
+                        text.isNotBlank() && text != "null"
+                    } }
+                if (address == null) raw.keys().forEach { key -> parse(raw.opt(key), key) }
+                else {
+                    val uri = posterAddress(apiHost, address) ?: return
+                    val extension = try { URI(uri).path.substringAfterLast('.', "").lowercase(Locale.ROOT) }
+                        catch (_: Exception) { "" }
+                    if (extension !in setOf("m3u8", "mp3", "aac", "m4a", "opus", "ogg", "flac")) return
+                    val language = listOf("language", "lang", "iso_639_1").firstNotNullOfOrNull {
+                        raw.optString(it).takeIf { text -> text.isNotBlank() && text != "null" }
+                    } ?: hint?.takeIf { it.matches(Regex("[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?")) }
+                    val label = listOf("label", "name", "title").firstNotNullOfOrNull {
+                        raw.optString(it).takeIf { text -> text.isNotBlank() && text != "null" }
+                    } ?: hint
+                    tracks += AudioTrack(uri, label?.take(80), language?.take(16))
+                }
+            }
+            is String -> {
+                val uri = posterAddress(apiHost, raw) ?: return
+                val extension = try { URI(uri).path.substringAfterLast('.', "").lowercase(Locale.ROOT) }
+                    catch (_: Exception) { "" }
+                if (extension in setOf("m3u8", "mp3", "aac", "m4a", "opus", "ogg", "flac"))
+                    tracks += AudioTrack(uri, hint, hint?.takeIf {
+                        it.matches(Regex("[a-zA-Z]{2,3}(-[a-zA-Z]{2,4})?"))
+                    })
+            }
+        }
+    }
+    parse(value)
+    return tracks.distinctBy { it.uri }
+}
+
+internal fun audioTracksForDetail(detail: Any?, apiHost: String, id: String,
+    movie: Boolean = false): List<AudioTrack> {
+    val result = detail as? JSONObject ?: return emptyList()
+    val rows = result.optJSONArray("data")
+    val selected = (0 until (rows?.length() ?: 0)).mapNotNull { rows?.optJSONObject(it) }
+        .filter { row -> if (movie) row.optString("video_id") == id && (row.optInt("is_file") == 1 ||
+            row.optBoolean("is_file")) else row.optString("id") == id }
+    return (selected.flatMap { portalAudioTracks(it.opt("audio_tracks"), apiHost) } +
+        portalAudioTracks(result.opt("audio_tracks"), apiHost)).distinctBy { it.uri }
 }
 
 /** Resolve portal-relative artwork without treating media commands as image addresses. */
