@@ -23,6 +23,10 @@ import com.ykinger.stalkertv.ui.decodeVodCategories
 import com.ykinger.stalkertv.ui.CapturedIdentity
 import com.ykinger.stalkertv.ui.capturedHandshakeQuery
 import com.ykinger.stalkertv.ui.capturedProfileQuery
+import com.ykinger.stalkertv.ui.portalProfileQuery
+import com.ykinger.stalkertv.ui.encodePortalProfiles
+import com.ykinger.stalkertv.ui.decodePortalProfiles
+import com.ykinger.stalkertv.ui.playlistStorageKey
 import com.ykinger.stalkertv.ui.capturedHeaders
 import com.ykinger.stalkertv.core.ContentKind
 import com.ykinger.stalkertv.core.Category
@@ -286,6 +290,10 @@ class PortalClientTest {
         assertEquals("0.2.18", profile.queryParameter("image_version"))
         assertEquals("", profile.queryParameter("device_id"))
         assertEquals("", profile.queryParameter("device_id2"))
+        val withIds = ("http://example.test/?" +
+            capturedProfileQuery(identity, 123456L, "ID 1/+&", "ID 2")).toHttpUrl()
+        assertEquals("ID 1/+&", withIds.queryParameter("device_id"))
+        assertEquals("ID 2", withIds.queryParameter("device_id2"))
         assertEquals("123456", profile.queryParameter("timestamp"))
         assertEquals("sample-profile", profile.queryParameter("prehash"))
         assertEquals("sample-random", JSONObject(profile.queryParameter("metrics")!!).getString("random"))
@@ -300,6 +308,31 @@ class PortalClientTest {
         assertEquals("Keep-Alive", request.header("Connection"))
         assertEquals(null, request.header("Accept"))
         assertEquals(null, request.header("Authorization"))
+    }
+
+    @Test fun optionalDeviceIdsAreSentOnlyWhenProvidedAndSavedPlaylistsRemainCompatible() {
+        val original = PortalProfile("serial", "http://example.test/server/load.php",
+            "00:1A:79:00:00:01", id = "saved")
+        val withoutIds = ("http://example.test/?" + portalProfileQuery(original)).toHttpUrl()
+        assertEquals(null, withoutIds.queryParameter("device_id"))
+        assertEquals(null, withoutIds.queryParameter("device_id2"))
+
+        val updated = original.copy(deviceId = "ID 1/+&", deviceId2 = "ID 2")
+        val withIds = ("http://example.test/?" + portalProfileQuery(updated)).toHttpUrl()
+        assertEquals("serial", withIds.queryParameter("sn"))
+        assertEquals("ID 1/+&", withIds.queryParameter("device_id"))
+        assertEquals("ID 2", withIds.queryParameter("device_id2"))
+        assertEquals(null, ("http://example.test/?" +
+            portalProfileQuery(original.copy(deviceId2 = "ID 2"))).toHttpUrl()
+            .queryParameter("device_id"))
+
+        assertEquals(listOf(updated), decodePortalProfiles(encodePortalProfiles(listOf(updated))))
+        val legacy = """[{"serial":"serial","host":"http://example.test/server/load.php",
+            "mac":"00:1A:79:00:00:01","name":"http://example.test/server/load.php","id":"saved"}]"""
+        assertEquals(listOf(original), decodePortalProfiles(legacy))
+        assertEquals(playlistStorageKey(original),
+            playlistStorageKey(original.copy(deviceId = "", deviceId2 = "")))
+        assertEquals(false, playlistStorageKey(original) == playlistStorageKey(updated))
     }
 
     @Test fun capturedRegistrationHeadersMatchHandshakeAndProfileOnWire() {

@@ -136,7 +136,9 @@ internal fun decodeVodCategories(raw: String): List<Category> = try {
 
 /** The stored key is a one-way digest, so credentials never enter plain storage. */
 internal fun playlistStorageKey(profile: PortalProfile): String {
-    val identity = "${profile.host}\n${profile.mac}\n${profile.serial}"
+    val identity = "${profile.host}\n${profile.mac}\n${profile.serial}" +
+        if (profile.deviceId.isBlank() && profile.deviceId2.isBlank()) "" else
+            "\n${profile.deviceId}\n${profile.deviceId2}"
     val digest = MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
     return "playlist:" + digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 }

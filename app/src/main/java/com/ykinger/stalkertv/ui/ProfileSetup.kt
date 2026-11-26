@@ -104,6 +104,8 @@ internal data class PortalProfile(
     val name: String = host,
     val id: String = "",
     val ownerProfileId: String? = null,
+    val deviceId: String = "",
+    val deviceId2: String = "",
 )
 
 internal fun playlistsForViewer(playlists: List<PortalProfile>, viewerId: String): List<PortalProfile> =
@@ -160,14 +162,7 @@ private class ProfileStore(context: Context) {
     fun save(profiles: List<PortalProfile>, selectedIndex: Int) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        val data = JSONArray().apply {
-            profiles.forEach { profile ->
-                put(JSONObject().put("serial", profile.serial).put("host", profile.host)
-                    .put("mac", profile.mac).put("name", profile.name)
-                    .put("id", profile.id)
-                    .put("owner_profile_id", profile.ownerProfileId ?: JSONObject.NULL))
-            }
-        }.toString().toByteArray(Charsets.UTF_8)
+        val data = encodePortalProfiles(profiles).toByteArray(Charsets.UTF_8)
         check(prefs.edit().putString("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putString("data", Base64.encodeToString(cipher.doFinal(data), Base64.NO_WRAP))
             .putInt("selected_index", selectedIndex).commit())
@@ -184,17 +179,31 @@ private class ProfileStore(context: Context) {
         val iv = prefs.getString("iv", null) ?: error("Missing IV")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
-        val plaintext = String(cipher.doFinal(Base64.decode(data, Base64.NO_WRAP)), Charsets.UTF_8)
-        // Preserve profiles saved by the original single-profile implementation.
-        val entries = if (plaintext.trimStart().startsWith("[")) JSONArray(plaintext)
-            else JSONArray().put(JSONObject(plaintext))
-        return (0 until entries.length()).map { index ->
-            val json = entries.getJSONObject(index)
-            PortalProfile(json.getString("serial"), json.getString("host"), json.getString("mac"),
-                json.optString("name").ifBlank { json.getString("host") },
-                json.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
-                json.optString("owner_profile_id").takeUnless { it.isBlank() || it == "null" })
-        }
+        return decodePortalProfiles(String(cipher.doFinal(Base64.decode(data, Base64.NO_WRAP)), Charsets.UTF_8))
+    }
+}
+
+internal fun encodePortalProfiles(profiles: List<PortalProfile>): String = JSONArray().apply {
+    profiles.forEach { profile ->
+        put(JSONObject().put("serial", profile.serial).put("host", profile.host)
+            .put("mac", profile.mac).put("name", profile.name)
+            .put("id", profile.id)
+            .put("owner_profile_id", profile.ownerProfileId ?: JSONObject.NULL)
+            .put("device_id", profile.deviceId).put("device_id2", profile.deviceId2))
+    }
+}.toString()
+
+internal fun decodePortalProfiles(plaintext: String): List<PortalProfile> {
+    // Preserve profiles saved by the original single-profile implementation.
+    val entries = if (plaintext.trimStart().startsWith("[")) JSONArray(plaintext)
+        else JSONArray().put(JSONObject(plaintext))
+    return (0 until entries.length()).map { index ->
+        val json = entries.getJSONObject(index)
+        PortalProfile(json.getString("serial"), json.getString("host"), json.getString("mac"),
+            json.optString("name").ifBlank { json.getString("host") },
+            json.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+            json.optString("owner_profile_id").takeUnless { it.isBlank() || it == "null" },
+            json.optString("device_id"), json.optString("device_id2"))
     }
 }
 
@@ -240,7 +249,8 @@ private fun encoded(value: String): String = URLEncoder.encode(value, "UTF-8").r
 internal fun capturedHandshakeQuery(identity: CapturedIdentity): String =
     "type=stb&action=handshake&token=&prehash=${encoded(identity.handshakePrehash)}"
 
-internal fun capturedProfileQuery(identity: CapturedIdentity, timestamp: Long): String {
+internal fun capturedProfileQuery(identity: CapturedIdentity, timestamp: Long,
+    deviceId: String = "", deviceId2: String = ""): String {
     val version = "ImageDescription: 0.2.18-r22-pub-270; ImageDate: Tue Dec 19 11:33:53 EET 2017; " +
         "PORTAL version: 5.6.1; API Version: JS API version: 328; " +
         "STB API version: 134; Player Engine version: 0x566"
@@ -248,7 +258,8 @@ internal fun capturedProfileQuery(identity: CapturedIdentity, timestamp: Long): 
         .put("model", "MAG270").put("type", "STB").put("uid", "")
         .put("random", identity.random).toString()
     return "type=stb&action=get_profile&ver=${encoded(version)}&sn=${encoded(identity.serial)}" +
-        "&stb_type=MAG270&client_type=STB&image_version=0.2.18&device_id=&device_id2=" +
+        "&stb_type=MAG270&client_type=STB&image_version=0.2.18" +
+        "&device_id=${encoded(deviceId)}&device_id2=${encoded(deviceId2)}" +
         "&auth_second_step=1&hw_version=1.7-BD-00&not_valid_token=0" +
         "&metrics=${encoded(metrics)}&hw_version_2=${encoded(identity.hwVersion2)}" +
         "&timestamp=$timestamp&api_signature=262&prehash=${encoded(identity.profilePrehash)}"
@@ -445,9 +456,12 @@ internal fun portalCounts(profile: PortalProfile, verified: VerifiedPortal,
 /** The same authenticated profile query is used for verification and resume health checks. */
 internal fun portalProfileQuery(profile: PortalProfile): String {
     val identity = capturedIdentity(profile)
-    if (identity != null) return capturedProfileQuery(identity, System.currentTimeMillis() / 1000)
+    if (identity != null) return capturedProfileQuery(identity, System.currentTimeMillis() / 1000,
+        profile.deviceId, profile.deviceId2)
     val serialParam = if (profile.serial.isBlank()) "" else "&sn=${URLEncoder.encode(profile.serial, "UTF-8")}"
-    return "type=stb&action=get_profile${serialParam}" +
+    val deviceIdParam = if (profile.deviceId.isBlank()) "" else "&device_id=${encoded(profile.deviceId)}"
+    val deviceId2Param = if (profile.deviceId2.isBlank()) "" else "&device_id2=${encoded(profile.deviceId2)}"
+    return "type=stb&action=get_profile${serialParam}${deviceIdParam}${deviceId2Param}" +
         "&stb_type=MAG250&hw_version=1.7-BD-00&image_version=218&client_type=STB" +
         "&JsHttpRequest=1-xml"
 }
@@ -519,6 +533,8 @@ fun ProfileSetup() {
     var playlistReturnScreen by remember { mutableStateOf("landing") }
     var playlistForEveryone by remember { mutableStateOf(false) }
     var serial by remember { mutableStateOf("") }
+    var deviceId by remember { mutableStateOf("") }
+    var deviceId2 by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
     var mac by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
@@ -548,6 +564,8 @@ fun ProfileSetup() {
     var editHost by remember { mutableStateOf("") }
     var editMac by remember { mutableStateOf("") }
     var editSerial by remember { mutableStateOf("") }
+    var editDeviceId by remember { mutableStateOf("") }
+    var editDeviceId2 by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val firstFocus = remember { FocusRequester() }
     // A newly created activity starts at Home, not a restored player/details route.
@@ -681,6 +699,8 @@ fun ProfileSetup() {
         editHost = profile.host
         editMac = profile.mac
         editSerial = profile.serial
+        editDeviceId = profile.deviceId
+        editDeviceId2 = profile.deviceId2
         message = ""
     }
     LaunchedEffect(Unit) {
@@ -1052,32 +1072,39 @@ fun ProfileSetup() {
                     ProfileField("Portal URL/host", editHost, !busy) { editHost = it }
                     ProfileField("MAC address", editMac, !busy) { editMac = it }
                     ProfileField("Serial ID (optional)", editSerial, !busy) { editSerial = it }
+                    ProfileField("Device ID 1 (optional)", editDeviceId, !busy) { editDeviceId = it }
+                    ProfileField("Device ID 2 (optional)", editDeviceId2, !busy) { editDeviceId2 = it }
                     if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(enabled = !busy, onClick = {
                         val candidate = try {
                             val name = editName.trim()
-                            require(name.isNotEmpty() && name.length <= 100 && editSerial.length <= 256)
+                            require(name.isNotEmpty() && name.length <= 100 &&
+                                listOf(editSerial, editDeviceId, editDeviceId2).all { it.length <= 256 })
                             require(Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}").matches(editMac.trim()))
                             val address = editHost.trim()
                             original.copy(name = name,
                                 host = if (address == original.host) original.host else endpoint(address),
-                                mac = editMac.trim().uppercase(), serial = editSerial.trim())
+                                mac = editMac.trim().uppercase(), serial = editSerial.trim(),
+                                deviceId = editDeviceId.trim(), deviceId2 = editDeviceId2.trim())
                         } catch (_: Exception) {
-                            message = "Enter a name (up to 100 characters), valid HTTP(S) portal URL, and MAC in AA:BB:CC:DD:EE:FF format."
+                            message = "Enter a name (up to 100 characters), valid HTTP(S) portal URL, and MAC in AA:BB:CC:DD:EE:FF format. Optional IDs must be at most 256 characters."
                             return@Button
                         }
                         if (playlists.withIndex().any { it.index != editingIndex &&
                                 (it.value.ownerProfileId == null || it.value.ownerProfileId == viewer?.id) &&
                                 it.value.host == candidate.host && it.value.mac == candidate.mac &&
-                                it.value.serial == candidate.serial }) {
+                                it.value.serial == candidate.serial &&
+                                it.value.deviceId == candidate.deviceId &&
+                                it.value.deviceId2 == candidate.deviceId2 }) {
                             message = "This playlist is already saved."
                             return@Button
                         }
                         val index = editingIndex
                         val wasSelected = selectedProfile == original
                         val credentialsChanged = candidate.host != original.host || candidate.mac != original.mac ||
-                            candidate.serial != original.serial
+                            candidate.serial != original.serial ||
+                            candidate.deviceId != original.deviceId || candidate.deviceId2 != original.deviceId2
                         busy = true
                         scope.launch {
                             var reconnect = false
@@ -1193,6 +1220,8 @@ fun ProfileSetup() {
                     ProfileField("MAC address", mac, !busy) { mac = it }
                     Text("Use the MAC address registered with your provider.", fontSize = 12.sp, color = settingsMuted)
                     ProfileField("Serial ID (optional)", serial, !busy) { serial = it }
+                    ProfileField("Device ID 1 (optional)", deviceId, !busy) { deviceId = it }
+                    ProfileField("Device ID 2 (optional)", deviceId2, !busy) { deviceId2 = it }
                     if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
                     if (busy && (scanningCategories || indexingChannels)) {
                         TvInlineStatus("Preparing playlist… " +
@@ -1208,17 +1237,20 @@ fun ProfileSetup() {
                     verticalArrangement = Arrangement.Center) {
                     Button(enabled = !busy, onClick = {
                     val candidate = try {
-                        require(serial.length <= 256)
+                        require(listOf(serial, deviceId, deviceId2).all { it.length <= 256 })
                         require(Regex("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}").matches(mac.trim()))
                         PortalProfile(serial.trim(), endpoint(host.trim()), mac.trim().uppercase(),
                             id = java.util.UUID.randomUUID().toString(),
                             ownerProfileId = if (playlistForEveryone) null else viewer?.id
-                                ?: error("No viewer selected"))
+                                ?: error("No viewer selected"),
+                            deviceId = deviceId.trim(), deviceId2 = deviceId2.trim())
                     } catch (_: Exception) {
-                        message = "Enter a valid HTTP(S) portal URL and MAC in AA:BB:CC:DD:EE:FF format. Serial ID is optional."
+                        message = "Enter a valid HTTP(S) portal URL and MAC in AA:BB:CC:DD:EE:FF format. Optional IDs must be at most 256 characters."
                         return@Button
                     }
-                    if (visiblePlaylists.any { it.host == candidate.host && it.mac == candidate.mac && it.serial == candidate.serial }) {
+                    if (visiblePlaylists.any { it.host == candidate.host && it.mac == candidate.mac &&
+                            it.serial == candidate.serial && it.deviceId == candidate.deviceId &&
+                            it.deviceId2 == candidate.deviceId2 }) {
                         message = "This playlist is already saved."
                         return@Button
                     }
@@ -1265,7 +1297,7 @@ fun ProfileSetup() {
                             installSession(verified)
                             processedCounts = counts
                             processedName = URI(candidate.host).host ?: "Stalker Portal"
-                            serial = ""; host = ""; mac = ""
+                            serial = ""; deviceId = ""; deviceId2 = ""; host = ""; mac = ""
                             message = "Connection verified. Playlist saved securely."
                             screen = "processed"
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
