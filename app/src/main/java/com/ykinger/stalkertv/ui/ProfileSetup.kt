@@ -306,7 +306,7 @@ internal fun portalRequest(profile: PortalProfile, query: String, token: String?
     } ?: "other"
     val action = params.queryParameter("action")?.takeIf {
         it in setOf("handshake", "get_profile", "get_main_info", "get_genres",
-            "get_categories", "get_all_channels", "get_ordered_list", "get_seasons",
+            "get_categories", "get_all_channels", "get_ordered_list", "get_info", "get_seasons",
             "get_series_info", "get_episodes", "get_series_data", "create_link",
             "get_short_epg", "get_epg_info", "get_simple_data_table", "get_events")
     } ?: "other"

@@ -31,6 +31,7 @@ import com.ykinger.stalkertv.ui.portalSubtitles
 import com.ykinger.stalkertv.ui.subtitlesForDetail
 import com.ykinger.stalkertv.ui.portalAudioTracks
 import com.ykinger.stalkertv.ui.audioTracksForDetail
+import com.ykinger.stalkertv.ui.portalTitleDetails
 import com.ykinger.stalkertv.ui.capturedHeaders
 import com.ykinger.stalkertv.core.ContentKind
 import com.ykinger.stalkertv.core.Category
@@ -604,6 +605,42 @@ class PortalClientTest {
             assertEquals(server.url("/posters/film.jpg").toString(), movie.artworkKey)
             assertEquals(server.url("/frames/show.jpg").toString(), show.artworkKey)
         } finally { server.shutdown() }
+    }
+
+    @Test fun vodMetadataUsesReportedGenresAndCreditsWithoutReplacingArtwork() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setBody("""{"js":[{"id":"42","title":"Comedy"}]}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"id":"101","name":"A Film",
+                "category_id":"42","pic":"/posters/film.jpg","screenshot_uri":"/frames/film.jpg",
+                "genres_str":"Action, Adventure","director":"A Director","actors":"A Star, B Star",
+                "rating_imdb":"7.8","country":"Canada","duration":"95 min"}],"total_items":1}}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"info":{"actors":["A Star","B Star","C Star"],
+                "description":"A fuller synopsis","genres":["Action","Adventure"],
+                "screenshot_uri":"/frames/different.jpg"}}}"""))
+            val profile = PortalProfile("", server.url("/server/load.php").toString(), "00:1A:79:00:00:01")
+            val repository = StalkerContentRepository(profile, session(profile, "demo-token"))
+            val film = (repository.loadPage(ContentKind.MOVIE, null, 1) as ProviderResult.Success)
+                .value.titles.single()
+            assertEquals(listOf("Action", "Adventure"), film.genres)
+            assertEquals(listOf("A Star", "B Star"), film.actors)
+            assertEquals("A Director", film.director)
+            assertEquals("7.8", film.rating)
+            val detail = repository.enrichedTitle(film)
+            assertEquals("A fuller synopsis", detail.description)
+            assertEquals(listOf("A Star", "B Star", "C Star"), detail.actors)
+            assertEquals(film.artworkKey, detail.artworkKey)
+            repeat(2) { server.takeRequest() }
+            val request = server.takeRequest().requestUrl!!
+            assertEquals("get_info", request.queryParameter("action"))
+            assertEquals("101", request.queryParameter("movie_id"))
+        } finally { server.shutdown() }
+        val fallback = portalTitleDetails(
+            com.ykinger.stalkertv.core.Title("show:2", "A Show", ContentKind.SERIES, "42"),
+            JSONObject("""{"id":"2","genre":"42"}"""), "Comedy")
+        assertEquals(emptyList<String>(), fallback.genres)
+        assertEquals("Comedy", fallback.categoryName)
     }
 
     @Test fun allMovieAndShowPagesShareCategoriesAndFilterMixedRowsLocally() = runBlocking {

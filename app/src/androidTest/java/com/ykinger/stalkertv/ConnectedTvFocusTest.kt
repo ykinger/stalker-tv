@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ykinger.stalkertv.core.*
 import com.ykinger.stalkertv.ui.ConnectedTvScreen
+import com.ykinger.stalkertv.ui.VodMetadataSource
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Rule
 import org.junit.Test
@@ -13,6 +14,54 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ConnectedTvFocusTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun movieDetailsDisplayAvailableMetadata() = detailDisplaysAvailableMetadata(ContentKind.MOVIE)
+
+    @Test fun showDetailsDisplayAvailableMetadata() = detailDisplaysAvailableMetadata(ContentKind.SERIES)
+
+    private fun detailDisplaysAvailableMetadata(kind: ContentKind) {
+        val title = Title("${kind.name.lowercase()}:1", "A Feature", kind, "comedy",
+            description = "A short synopsis")
+        val repository = object : ContentRepository, VodMetadataSource {
+            override suspend fun catalogue() = ProviderResult.Success(Catalogue(
+                listOf(Category("comedy", "Comedy")), listOf(title)))
+            override suspend fun details(id: String): ProviderResult<Title> = ProviderResult.Unsupported
+            override suspend fun seasons(seriesId: String): ProviderResult<List<Season>> = ProviderResult.Unsupported
+            override suspend fun programmes(channelId: String): ProviderResult<List<Programme>> =
+                ProviderResult.Unsupported
+            override suspend fun resolve(id: String): ProviderResult<PlaybackSource> = ProviderResult.Unsupported
+            override suspend fun enrichedTitle(title: Title) = title.copy(
+                genres = listOf("Comedy", "Adventure"), director = "A Director",
+                actors = listOf("First Actor", "Second Actor"), rating = "8.1",
+                country = "Canada", duration = "95 min")
+        }
+        compose.setContent { ConnectedTvScreen(AppContainer(repository)) {} }
+        compose.onNodeWithContentDescription(if (kind == ContentKind.MOVIE) "Movies" else "Shows")
+            .performClick()
+        compose.onNode(hasText("Comedy") and hasClickAction()).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription("A Feature").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("A Feature").performClick()
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithContentDescription(
+                if (kind == ContentKind.MOVIE) "Movie details" else "Show details")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("Genres: Comedy, Adventure", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("Director: A Director", useUnmergedTree = true)
+                    .fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("Cast: First Actor, Second Actor", useUnmergedTree = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Rating: 8.1", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Country: Canada", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("Runtime: 95 min", useUnmergedTree = true).assertExists()
+    }
 
     @Test fun leftMenuCanSwitchViewerProfile() {
         var switched = false

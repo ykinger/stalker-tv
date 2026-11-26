@@ -200,6 +200,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
     var searchVodPage by remember(search, section) { mutableIntStateOf(1) }
     var programmes by remember { mutableStateOf<Map<String, List<Programme>>>(emptyMap()) }
     var vodTitle by remember { mutableStateOf<Title?>(null) }
+    var vodDetailTitle by remember { mutableStateOf<Title?>(null) }
     var vodCategory by remember { mutableStateOf<String?>(null) }
     var vodCategoryLabel by remember { mutableStateOf<String?>(null) }
     var movieSearch by remember { mutableStateOf("") }
@@ -657,6 +658,13 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
             }
             vodLoading = false
         }
+    }
+    LaunchedEffect(vodTitle?.id) {
+        vodDetailTitle = vodTitle
+        val title = vodTitle ?: return@LaunchedEffect
+        if (title.kind != ContentKind.MOVIE && title.kind != ContentKind.SERIES) return@LaunchedEffect
+        val metadata = (model.repository as? VodMetadataSource)?.enrichedTitle(title) ?: return@LaunchedEffect
+        if (vodTitle?.id == title.id) vodDetailTitle = metadata
     }
     fun loadEpisodes(title: Title, season: Season, next: Int) {
         val current = seasonEpisodes[season.id]
@@ -1317,7 +1325,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 }},
                                 retryModifier = Modifier.focusRequester(guideFocus))
                         } else if (vodTitle != null) {
-                            val title = vodTitle!!
+                            val title = vodDetailTitle?.takeIf { it.id == vodTitle?.id } ?: vodTitle!!
                             val firstEpisode = seasons.firstOrNull()?.let { seasonEpisodes[it.id]?.episodes?.firstOrNull() }
                             val detailListState = key(title.id) { rememberLazyListState() }
                             val heroFocus = remember(title.id) { FocusRequester() }
@@ -1330,7 +1338,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 verticalArrangement = Arrangement.spacedBy(20.dp),
                                 contentPadding = PaddingValues(bottom = 24.dp)) {
                                 item(key = "hero") {
-                                    Column(Modifier.fillMaxWidth().height(290.dp).padding(12.dp),
+                                    Column(Modifier.fillMaxWidth().heightIn(min = 290.dp).padding(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Column(Modifier.fillMaxWidth()
                                             .focusRequester(if (title.kind == ContentKind.SERIES && firstEpisode == null)
@@ -1351,11 +1359,20 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                                 seasons.takeIf { title.kind == ContentKind.SERIES && it.isNotEmpty() }
                                                     ?.let { "${it.size} ${if (it.size == 1) "season" else "seasons"}" })
                                             if (summary.isNotEmpty()) Text(summary.joinToString("  •  "), color = muted)
-                                            title.description?.let { Text(it, color = muted, maxLines = 3) }
+                                            title.description?.let { Text(it, color = muted) }
+                                            if (title.genres.isNotEmpty())
+                                                Text("Genres: ${title.genres.joinToString(", ")}", color = muted)
+                                            else title.categoryName?.let { Text("Category: $it", color = muted) }
+                                            title.rating?.let { Text("Rating: $it", color = muted) }
+                                            title.director?.let { Text("Director: $it", color = muted) }
+                                            if (title.actors.isNotEmpty())
+                                                Text("Cast: ${title.actors.joinToString(", ")}", color = muted)
+                                            title.country?.let { Text("Country: $it", color = muted) }
+                                            title.duration?.let { Text("Runtime: $it", color = muted) }
                                             error?.let { Text(it, color = muted) }
                                             if (resolving) Text("Loading video…", color = muted)
                                         }
-                                        Spacer(Modifier.weight(1f))
+                                        Spacer(Modifier.height(12.dp))
                                         if (title.kind == ContentKind.MOVIE) {
                                             GuideAction("Play movie", modifier = Modifier.width(220.dp)
                                                 .focusRequester(guideFocus).focusProperties { up = heroFocus }

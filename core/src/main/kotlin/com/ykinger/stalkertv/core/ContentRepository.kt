@@ -20,6 +20,13 @@ data class Title(
     val description: String? = null,
     val artworkKey: String? = null,
     val year: Int? = null,
+    val genres: List<String> = emptyList(),
+    val actors: List<String> = emptyList(),
+    val director: String? = null,
+    val rating: String? = null,
+    val country: String? = null,
+    val duration: String? = null,
+    val categoryName: String? = null,
 )
 
 data class Season(val id: String, val seriesId: String, val number: Int, val episodes: List<Title>)

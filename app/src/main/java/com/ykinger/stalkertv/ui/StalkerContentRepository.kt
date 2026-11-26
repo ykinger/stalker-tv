@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -25,6 +27,10 @@ internal interface EpisodeOrderSource {
     fun episodeNumber(id: String): Int?
 }
 
+internal interface VodMetadataSource {
+    suspend fun enrichedTitle(title: Title): Title
+}
+
 internal class StalkerContentRepository(
     private val profile: PortalProfile,
     private val session: PortalSessionHolder,
@@ -33,7 +39,7 @@ internal class StalkerContentRepository(
     private val onVodCategoriesLoaded: (List<Category>) -> Unit = {},
     initialChannelIndex: List<ChannelIndexEntry>? = null,
 ) : PagedContentRepository, VodCategoryKindSource, SearchContentRepository,
-    ChannelNavigationSource, EpisodeOrderSource {
+    ChannelNavigationSource, EpisodeOrderSource, VodMetadataSource {
     private data class EpisodeReference(val seriesId: String, val seasonId: String,
         val episodeId: String, val seriesNumber: String?, val command: String?, val number: Int?)
     override fun categoryKind(categoryId: String): ContentKind? = categoryKinds[categoryId]
@@ -215,7 +221,9 @@ internal class StalkerContentRepository(
             val title = Title(id, row.optString("name").ifBlank { "Title $rawId" }, itemKind, itemCategory,
                 row.optString("description").ifBlank { null }, artwork,
                 row.optString("year").toIntOrNull())
-            Triple(title, command, row)
+            val categoryName = categoryCache["vod"]?.firstOrNull { it.id == itemCategory }
+                ?.name?.takeUnless { it.equals("All", ignoreCase = true) || it == "*" }
+            Triple(if (isChannelRow) title else portalTitleDetails(title, row, categoryName), command, row)
         }
         // All VOD categories are kind-specific, but an unfiltered All page is
         // mixed. Only the latter needs the requested kind applied locally.
@@ -359,6 +367,29 @@ internal class StalkerContentRepository(
             ?.let { ProviderResult.Success(it) } ?: ProviderResult.Empty
     }
 
+    override suspend fun enrichedTitle(title: Title): Title {
+        if (title.kind != ContentKind.MOVIE && title.kind != ContentKind.SERIES) return title
+        return withContext(Dispatchers.IO) {
+            try {
+                val response = withTimeout(6_000) {
+                    session.request("type=vod&action=get_info&movie_id=" +
+                        URLEncoder.encode(title.id.substringAfter(':'), "UTF-8") +
+                        "&JsHttpRequest=1-xml")
+                } as? JSONObject ?: return@withContext title
+                val info = response.optJSONObject("info") ?: response.optJSONObject("data") ?: response
+                val categoryName = categoryCache["vod"]?.firstOrNull { it.id == title.categoryId }
+                    ?.name?.takeUnless { it.equals("All", ignoreCase = true) || it == "*" }
+                portalTitleDetails(title, info, categoryName)
+            } catch (_: TimeoutCancellationException) {
+                title
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                title
+            }
+        }
+    }
+
     override suspend fun seasons(seriesId: String): ProviderResult<List<Season>> = safely("catalogue.seasons") {
         if (rememberTitle(seriesId)?.kind != ContentKind.SERIES) return@safely ProviderResult.Empty
         val rawId = seriesId.removePrefix("series:")
@@ -466,6 +497,48 @@ internal fun movieFileLinkCommand(detail: Any?, movieId: String): String? {
         row.optString("id").takeIf { it.matches(Regex("[0-9]{1,20}")) }
     }.distinct()
     return files.singleOrNull()?.let { "/media/file_$it.mpg" }
+}
+
+/** Stalker VOD rows vary by portal; missing metadata never replaces known values. */
+internal fun portalTitleDetails(title: Title, row: JSONObject, categoryName: String? = null): Title {
+    val info = row.optJSONObject("info")
+    fun value(vararg keys: String): Any? = keys.firstNotNullOfOrNull { key ->
+        (info?.opt(key) ?: row.opt(key)).takeUnless { it == null || it == JSONObject.NULL }
+    }
+    fun text(vararg keys: String): String? = when (val raw = value(*keys)) {
+        is String -> raw.trim().takeUnless { it.isBlank() || it in setOf("null", "0", "false") }
+        is Number -> raw.toString().takeUnless { it == "0" }
+        else -> null
+    }
+    fun names(raw: Any?): List<String> = when (raw) {
+        is JSONArray -> (0 until minOf(raw.length(), 40)).mapNotNull { index ->
+            when (val item = raw.opt(index)) {
+                is JSONObject -> item.optString("name").ifBlank { item.optString("title") }
+                    .takeUnless { it.isBlank() || it == "null" }
+                is String -> item.takeUnless { it.isBlank() || it == "null" }
+                else -> null
+            }
+        }
+        is String -> raw.split(',', '|').map(String::trim).filterNot {
+            it.isBlank() || it in setOf("null", "0", "false")
+        }
+        else -> emptyList()
+    }.map { it.trim().take(80) }.distinctBy { it.lowercase(Locale.ROOT) }.take(20)
+    val genres = names(value("genres_str", "genres", "genre")).filterNot {
+        it.all(Char::isDigit)
+    }
+    return title.copy(
+        description = text("description", "plot", "storyline") ?: title.description,
+        year = text("year")?.toIntOrNull() ?: title.year,
+        genres = genres.ifEmpty { title.genres },
+        categoryName = categoryName?.trim()?.takeIf { it.isNotBlank() } ?: title.categoryName,
+        actors = names(value("actors", "cast", "starring")).ifEmpty { title.actors },
+        director = names(value("director", "directors")).takeIf { it.isNotEmpty() }
+            ?.joinToString(", ") ?: text("director", "directors") ?: title.director,
+        rating = text("rating_imdb", "rating", "imdb_rating") ?: title.rating,
+        country = text("country") ?: title.country,
+        duration = text("duration", "time", "length") ?: title.duration,
+    )
 }
 
 /** Only attach subtitle files with a format Media3 can decode. Never treat video links as subtitles. */
