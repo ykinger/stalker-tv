@@ -11,10 +11,10 @@ val localSettings = Properties().apply {
 }
 fun buildString(value: String) = "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 android {
-    namespace = "com.ykinger.stalkertv"
+    namespace = "com.ykinger.vibetv"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.ykinger.stalkertv"
+        applicationId = "com.ykinger.vibetv"
         minSdk = 26
         targetSdk = 35
         versionCode = 2
