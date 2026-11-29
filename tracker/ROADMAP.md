@@ -23,6 +23,11 @@
    profile and one playlist; an annual subscription or a one-time purchase unlocks
    more. See [BILLING-001](stories/BILLING-001.md).
 8. **Release:** security review, device matrix, signing, installation, release notes,
-   Play Console listing and internal testing.
+    Play Console listing and internal testing.
+
+**Future discovery and library features:** Free genre filtering (FIND-002) and
+liked lists (LIB-001); Pro new episodes for favourite shows (LIB-003), watch
+history (LIB-004), and timestamp-based Continue Watching (LIB-002). Provider
+metadata and seeking support determine availability.
 
 Docker success is simulated protocol evidence, not real-provider compatibility.

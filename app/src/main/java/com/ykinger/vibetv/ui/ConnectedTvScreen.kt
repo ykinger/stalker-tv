@@ -164,7 +164,7 @@ internal fun channelsInGroup(catalogue: Catalogue, group: String?, paged: Boolea
 @Composable
 internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () -> Unit = {},
     profileName: String = "Profile", sessionStatus: StateFlow<PortalSessionStatus> = idlePortalSessionStatus,
-    onSwitchProfile: () -> Unit = {}) {
+    onSwitchProfile: () -> Unit = {}, onPrivacyPolicy: () -> Unit = {}) {
     val model: CatalogueViewModel = viewModel(
         key = "connected-${System.identityHashCode(container)}",
         factory = viewModelFactory { initializer { CatalogueViewModel(container) } },
@@ -584,14 +584,9 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
         val show = vodTitle?.takeIf { it.kind == ContentKind.SERIES } ?: return@LaunchedEffect
         val currentId = playingId?.takeIf { it.startsWith("episode:") } ?: return@LaunchedEffect
         if (!fullScreen || source == null) return@LaunchedEffect
-        suspend fun neighbor(direction: Int): EpisodePlayback? {
-            val adjacent = adjacentEpisode(show, currentId, direction) ?: return null
-            val resolved = model.repository.resolve(adjacent.id) as? ProviderResult.Success ?: return null
-            return EpisodePlayback(adjacent.id, resolved.value)
-        }
-        // Starting the selected episode never waits for these optional links.
-        val next = neighbor(1)
-        val previous = neighbor(-1)
+        // Discover episode IDs ahead of time, but resolve short-lived URLs only on selection.
+        val next = adjacentEpisode(show, currentId, 1)?.id
+        val previous = adjacentEpisode(show, currentId, -1)?.id
         if (vodTitle?.id == show.id && playingId == currentId && fullScreen)
             episodeQueue = EpisodeQueue(currentId, previous, next)
     }
@@ -794,15 +789,27 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
         }
         val channels = indexedChannels.ifEmpty { loadedChannels }
         val channelIndex = channels.indexOfFirst { it.id == playingId }
+        val playbackTitle = if (section == "TV") {
+            channels.firstOrNull { it.id == playingId }?.name
+                ?: selectedChannelTitle?.takeIf { it.id == playingId }?.name
+        } else {
+            val show = vodTitle?.name
+            val episodeName = seasonEpisodes.values.asSequence().flatMap { it.episodes.asSequence() }
+                .firstOrNull { it.id == playingId }?.name?.takeIf { it.isNotBlank() }
+            listOfNotNull(show?.takeIf { it.isNotBlank() },
+                episodeName?.takeIf { section == "Shows" && it != show }).joinToString(" — ")
+        }
         SamplePlayer(source!!, live = section == "TV",
+            title = playbackTitle,
             onChannelUp = { if (channelIndex >= 0)
                 channels.getOrNull(channelIndex + 1)?.let { openChannel(it, expandWhenReady = true) } },
             onChannelDown = { if (channelIndex >= 0)
                 channels.getOrNull(channelIndex - 1)?.let { openChannel(it, expandWhenReady = true) } },
             episodeId = playingId?.takeIf { section == "Shows" },
             episodeQueue = episodeQueue,
-            onEpisodeChanged = { id ->
-                if (id != playingId && vodTitle?.kind == ContentKind.SERIES) playingId = id
+            onEpisodeSelected = { id ->
+                if (id != playingId && vodTitle?.kind == ContentKind.SERIES)
+                    playVod(Title(id, "", ContentKind.SERIES, ""))
             },
             episode = section == "Shows" && playingId?.startsWith("episode:") == true,
             status = if (resolving) "Loading…" else error,
@@ -1258,11 +1265,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                 when (section) {
                     "Settings" -> {
                         GuideAction("Playlists", modifier = Modifier.focusRequester(guideFocus), onClick = onManagePlaylists)
-                        GuideAction("Refresh channels", onClick = {
-                            section = "TV"; group = null; area = "guide"
-                            selectedId = null; source = null; playingId = null
-                            model.loadSection(ContentKind.CHANNEL, force = true)
-                        })
+                        GuideAction("Privacy policy", onClick = onPrivacyPolicy)
                     }
                     "Search" -> {
                         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
@@ -1287,8 +1290,12 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 else -> {
                                     SearchGroupResult("Channels", results.channels, ::openSearchResult)
                                     val loadMoreVod = {
-                                        if (!searchResults.movies.loading && searchResults.movies.hasMore)
+                                        if (!searchResults.movies.loading && searchResults.movies.hasMore) {
+                                            searchResults = searchResults.copy(
+                                                movies = searchResults.movies.copy(loading = true),
+                                                shows = searchResults.shows.copy(loading = true))
                                             searchVodPage++
+                                        }
                                     }
                                     SearchGroupResult("Movies", results.movies, ::openSearchResult, loadMoreVod)
                                     SearchGroupResult("Shows", results.shows, ::openSearchResult, loadMoreVod)
@@ -1362,7 +1369,6 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                             title.description?.let { Text(it, color = muted) }
                                             if (title.genres.isNotEmpty())
                                                 Text("Genres: ${title.genres.joinToString(", ")}", color = muted)
-                                            else title.categoryName?.let { Text("Category: $it", color = muted) }
                                             title.rating?.let { Text("Rating: $it", color = muted) }
                                             title.director?.let { Text("Director: $it", color = muted) }
                                             if (title.actors.isNotEmpty())
@@ -1522,8 +1528,12 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 }
                                 previousPosterCount = titles.size
                             }
+                            // All VOD pages can contain only the other kind (or
+                            // duplicates). Keep scanning while the viewport needs
+                            // posters; each batch is bounded by the view model.
+                            val scanMixedAll = portalFilteredVod && vodCategory == null
                             val canPrefetch = !otherKindOnly && loaded.value.hasMore && !loadingNext && !pageFailed &&
-                                (lastAutoCount != titles.size || autoFetchesAtCount < 2)
+                                (scanMixedAll || lastAutoCount != titles.size || autoFetchesAtCount < 2)
                             LaunchedEffect(section, vodCategory, titles.size, canPrefetch, gridState, rowState) {
                                 if (lastAutoCount != titles.size) {
                                     lastAutoCount = titles.size
@@ -1692,18 +1702,20 @@ private fun SearchGroupResult(label: String, state: SearchGroupState, onSelect: 
     onLoadMore: (() -> Unit)? = null) {
     Text(label, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
         modifier = Modifier.padding(top = 8.dp))
-    if (state.loading && state.titles.isEmpty()) TvInlineStatus("Searching $label…", loading = true)
     state.message?.let { TvInlineStatus(it, loading = false) }
-    if (state.titles.isNotEmpty()) {
-        val rowState = rememberLazyListState()
-        LaunchedEffect(rowState, state.titles.size, state.hasMore, state.loading) {
-            if (onLoadMore != null && state.hasMore && !state.loading) {
+    val rowState = rememberLazyListState()
+    LaunchedEffect(rowState, state.titles.size, state.hasMore, state.loading) {
+        if (onLoadMore != null && state.hasMore && !state.loading) {
+            if (state.titles.isEmpty()) {
+                onLoadMore()
+            } else {
                 snapshotFlow {
-                    rowState.isScrollInProgress &&
-                        rowState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == state.titles.lastIndex
+                    rowState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == state.titles.lastIndex
                 }.collect { if (it) onLoadMore() }
             }
         }
+    }
+    if (state.titles.isNotEmpty()) {
         LazyRow(Modifier.fillMaxWidth().semantics { contentDescription = "$label search results" }.focusGroup(),
             state = rowState,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -1718,7 +1730,6 @@ private fun SearchGroupResult(label: String, state: SearchGroupState, onSelect: 
                 }
             }
         }
-        if (state.loading) TvInlineStatus("Loading more $label…", loading = true)
     } else if (!state.loading && state.message == null) {
         Text(if (state.hasMore) "No ${label.lowercase()} on this page yet"
             else "No ${label.lowercase()} found", color = muted, fontSize = 14.sp)
@@ -1748,7 +1759,8 @@ private fun SearchResultCard(title: Title, onFocus: () -> Unit, onClick: () -> U
             Artwork(title, Modifier.fillMaxWidth().height(if (channel) 76.dp else 210.dp),
                 contentScale = if (channel) ContentScale.Crop else ContentScale.Fit)
             Text(title.name, modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                maxLines = 1, fontSize = 14.sp, color = if (focused) Color.Black else Color.White)
+                maxLines = if (channel) 1 else Int.MAX_VALUE,
+                fontSize = 14.sp, color = if (focused) Color.Black else Color.White)
         }
     }
 }

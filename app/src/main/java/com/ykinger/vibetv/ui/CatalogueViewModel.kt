@@ -82,10 +82,17 @@ class CatalogueViewModel(private val container: AppContainer) : ViewModel() {
             viewModelScope.launch {
                 val source = repository
                 val loaded = if (source is PagedContentRepository) {
-                    val result = source.loadPage(requested.kind, requested.category, 1,
-                        requested.search, requested.sort)
+                    val batch = if (requested.kind != ContentKind.CHANNEL && requested.category == null)
+                        loadVodPageBatch(1, requested.kind) { page ->
+                            source.loadPage(requested.kind, requested.category, page, requested.search, requested.sort)
+                        }
+                    else VodPageBatch(source.loadPage(requested.kind, requested.category, 1,
+                        requested.search, requested.sort), 1)
+                    val result = batch.result
                     if (version != requestVersion || requested != pageKey(kind, categoryId, search, sort))
                         return@launch
+                    if (result is ProviderResult.Success) page = batch.lastPage
+                    _pageFailed.value = batch.failedAfterProgress
                     if (requested.kind != ContentKind.CHANNEL && requested.category == null &&
                         result is ProviderResult.Success && !result.value.hasMore)
                         _vodKinds.value = result.value.titles.map { it.kind }.toSet()
@@ -140,8 +147,13 @@ class CatalogueViewModel(private val container: AppContainer) : ViewModel() {
         _pageFailed.value = false
         nextPage = viewModelScope.launch {
             try {
-                when (val result = source.loadPage(requested.kind, requested.category, next,
-                    requested.search, requested.sort)) {
+                val batch = if (requested.kind != ContentKind.CHANNEL && requested.category == null)
+                    loadVodPageBatch(next, requested.kind, current.titles.map { it.id }.toSet()) { page ->
+                        source.loadPage(requested.kind, requested.category, page, requested.search, requested.sort)
+                    }
+                else VodPageBatch(source.loadPage(requested.kind, requested.category, next,
+                    requested.search, requested.sort), next)
+                when (val result = batch.result) {
                     is ProviderResult.Success -> {
                         if (version != requestVersion || requested != pageKey(kind, categoryId, search, sort))
                             return@launch
@@ -154,9 +166,10 @@ class CatalogueViewModel(private val container: AppContainer) : ViewModel() {
                             hasMore = incoming.hasMore)
                         displayedPage = requested to updated
                         _state.value = LoadState.Ready(updated)
+                        _pageFailed.value = batch.failedAfterProgress
                         if (requested.kind != ContentKind.CHANNEL && requested.category == null && !incoming.hasMore)
                             _vodKinds.value = merged.map { it.kind }.toSet()
-                        page = next
+                        page = batch.lastPage
                     }
                     is ProviderResult.Failure -> {
                         if (version != requestVersion || requested != pageKey(kind, categoryId, search, sort))

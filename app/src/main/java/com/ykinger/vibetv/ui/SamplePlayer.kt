@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -42,14 +43,17 @@ import com.ykinger.vibetv.BuildConfig
 import com.ykinger.vibetv.core.PlaybackSource
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 
-/** A resolved, bounded episode window; unavailable links are left out of the player timeline. */
-data class EpisodePlayback(val id: String, val source: PlaybackSource)
-data class EpisodeQueue(val currentId: String, val previous: EpisodePlayback? = null,
-    val next: EpisodePlayback? = null)
+/** Adjacent episode IDs; their expiring playback links are resolved on demand. */
+data class EpisodeQueue(val currentId: String, val previous: String? = null,
+    val next: String? = null)
 
-internal fun playbackMediaItem(source: PlaybackSource, id: String = source.uri): MediaItem =
+internal fun playbackMediaItem(source: PlaybackSource, id: String = source.uri,
+    title: String? = null): MediaItem =
     MediaItem.Builder().setUri(source.uri).setMediaId(id)
+        .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
         .setSubtitleConfigurations(source.subtitles.mapIndexed { index, track ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.uri))
                 .setMimeType(track.mimeType)
@@ -61,8 +65,8 @@ internal fun playbackMediaItem(source: PlaybackSource, id: String = source.uri):
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun playbackMediaSource(source: PlaybackSource, id: String,
-    factory: DefaultMediaSourceFactory): MediaSource {
-    val video = factory.createMediaSource(playbackMediaItem(source, id))
+    factory: DefaultMediaSourceFactory, title: String? = null): MediaSource {
+    val video = factory.createMediaSource(playbackMediaItem(source, id, title))
     if (source.audioTracks.isEmpty()) return video
     val audio = source.audioTracks.map { track ->
         factory.createMediaSource(MediaItem.fromUri(track.uri))
@@ -73,14 +77,18 @@ internal fun playbackMediaSource(source: PlaybackSource, id: String,
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
+    title: String? = null,
     onChannelUp: () -> Unit = {}, onChannelDown: () -> Unit = {},
     episodeId: String? = null, episodeQueue: EpisodeQueue? = null,
-    onEpisodeChanged: (String) -> Unit = {},
+    onEpisodeSelected: (String) -> Unit = {},
     episode: Boolean = false, status: String? = null, onBack: () -> Unit) {
     val context = LocalContext.current
-    val currentEpisodeChanged by rememberUpdatedState(onEpisodeChanged)
+    val currentEpisodeSelected by rememberUpdatedState(onEpisodeSelected)
+    val currentQueue by rememberUpdatedState(episodeQueue)
     var error by remember(source) { mutableStateOf(false) }
     var resumePlayback by remember(source) { mutableStateOf(true) }
+    var playerIsPlaying by remember(source) { mutableStateOf(false) }
+    var showTitle by remember(source, title) { mutableStateOf(false) }
     val headersByUri = remember(context, source) {
         ConcurrentHashMap<String, Map<String, String>>().apply {
             put(source.uri, source.headers)
@@ -109,47 +117,39 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
         remember(context, source) {
             ExoPlayer.Builder(context).setMediaSourceFactory(mediaSourceFactory).build().apply {
                 if (source.audioTracks.isEmpty())
-                    setMediaItem(playbackMediaItem(source, initialEpisodeId ?: source.uri))
+                    setMediaItem(playbackMediaItem(source, initialEpisodeId ?: source.uri, title))
                 else setMediaSource(playbackMediaSource(source, initialEpisodeId ?: source.uri,
-                    mediaSourceFactory))
+                    mediaSourceFactory, title))
                 prepare()
             }
         }
-    // Keep the playing item intact when adjacent links arrive or the player
-    // advances. Removing only non-current entries never resets playback position.
     LaunchedEffect(player, episodeQueue) {
-        val queue = episodeQueue ?: return@LaunchedEffect
-        if (player.currentMediaItem?.mediaId != queue.currentId) return@LaunchedEffect
-        val current = player.currentMediaItem ?: return@LaunchedEffect
-        val index = player.currentMediaItemIndex
-        queue.previous?.let { headersByUri[it.source.uri] = it.source.headers }
-        queue.next?.let { headersByUri[it.source.uri] = it.source.headers }
-        listOfNotNull(queue.previous, queue.next).forEach { episode ->
-            episode.source.subtitles.forEach { headersByUri[it.uri] = episode.source.headers }
-            episode.source.audioTracks.forEach { headersByUri[it.uri] = episode.source.headers }
+        if (player.playbackState == Player.STATE_ENDED)
+            episodeQueue?.takeIf { it.currentId == player.currentMediaItem?.mediaId }
+                ?.next?.let(currentEpisodeSelected)
+    }
+    LaunchedEffect(player, title) {
+        showTitle = false
+        if (!title.isNullOrBlank()) {
+            snapshotFlow { playerIsPlaying }.first { it }
+            showTitle = true
+            delay(5_000)
+            showTitle = false
         }
-        if (index + 1 < player.mediaItemCount) player.removeMediaItems(index + 1, player.mediaItemCount)
-        if (index > 0) player.removeMediaItems(0, index)
-        queue.previous?.let {
-            if (it.source.audioTracks.isEmpty())
-                player.addMediaItem(0, playbackMediaItem(it.source, it.id))
-            else player.addMediaSource(0, playbackMediaSource(it.source, it.id, mediaSourceFactory))
-        }
-        queue.next?.let {
-            if (it.source.audioTracks.isEmpty())
-                player.addMediaItem(playbackMediaItem(it.source, it.id))
-            else player.addMediaSource(playbackMediaSource(it.source, it.id, mediaSourceFactory))
-        }
-        check(player.currentMediaItem?.mediaId == current.mediaId)
     }
     DisposableEffect(player) {
         val listener =
             object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    playerIsPlaying = isPlaying
                     if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING)
                         Log.d(PORTAL_TAG, "stage=playback.player playing=$isPlaying")
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED) {
+                        currentQueue?.takeIf { it.currentId == player.currentMediaItem?.mediaId }
+                            ?.next?.let(currentEpisodeSelected)
+                    }
                     if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG,
                         "stage=playback.player state=${when (playbackState) {
                             Player.STATE_IDLE -> "idle"
@@ -172,7 +172,6 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     val id = mediaItem?.mediaId ?: return
                     activeHeaders.set(headersByUri[mediaItem.localConfiguration?.uri.toString()] ?: source.headers)
-                    if (initialEpisodeId != null) currentEpisodeChanged(id)
                 }
             }
         player.addListener(listener)
@@ -221,6 +220,8 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                         channelUp = onChannelUp
                         channelDown = onChannelDown
                         episodeControls = episode
+                        this.episodeQueue = currentQueue
+                        episodeSelected = { currentEpisodeSelected(it) }
                         useController = true
                         controllerAutoShow = !live
                         if (live) setControllerShowTimeoutMs(3_000)
@@ -239,9 +240,16 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                     it.channelUp = onChannelUp
                     it.channelDown = onChannelDown
                     it.episodeControls = episode
+                    it.episodeQueue = currentQueue
+                    it.episodeSelected = { id -> currentEpisodeSelected(id) }
+                    it.updateEpisodeButtons()
                 },
                 onRelease = { it.clearPlayer() },
             )
+            if (showTitle && !title.isNullOrBlank()) Text(title,
+                modifier = Modifier.align(Alignment.TopStart).padding(24.dp)
+                    .background(Color.Black.copy(alpha = 0.75f)).padding(12.dp),
+                color = Color.White)
             if (status != null) Text(status, modifier = Modifier.align(Alignment.TopCenter)
                 .background(Color.Black.copy(alpha = 0.8f)).padding(12.dp))
             }
@@ -255,11 +263,13 @@ private class RemotePlayerView(context: Context, private val live: Boolean) : Pl
     var channelUp: () -> Unit = {}
     var channelDown: () -> Unit = {}
     var episodeControls: Boolean = false
+    var episodeQueue: EpisodeQueue? = null
+    var episodeSelected: (String) -> Unit = {}
     var restartedEpisode = false
     private var lastEpisodeId: String? = null
     private val episodeButtonListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
-            post { enablePreviousButton() }
+            post { updateEpisodeButtons() }
         }
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             if (mediaItem?.mediaId != lastEpisodeId) {
@@ -283,11 +293,16 @@ private class RemotePlayerView(context: Context, private val live: Boolean) : Pl
         player = null
     }
 
-    private fun enablePreviousButton() {
+    fun updateEpisodeButtons() {
         if (!episodeControls || !isControllerFullyVisible) return
         findViewById<View>(androidx.media3.ui.R.id.exo_prev)?.apply {
             isEnabled = true
             isFocusable = true
+        }
+        findViewById<View>(androidx.media3.ui.R.id.exo_next)?.apply {
+            isEnabled = episodeQueue?.next != null
+            isFocusable = isEnabled
+            alpha = if (isEnabled) 1f else 0.3f
         }
     }
     private val focusLogger = ViewTreeObserver.OnGlobalFocusChangeListener { old, new ->
@@ -327,12 +342,15 @@ private class RemotePlayerView(context: Context, private val live: Boolean) : Pl
                     if (!restartedEpisode) {
                         playback?.seekTo(0)
                         restartedEpisode = true
-                    } else if (playback?.hasPreviousMediaItem() == true) {
-                        playback.seekToPreviousMediaItem()
+                    } else {
+                        episodeQueue?.previous?.let(episodeSelected)
                     }
                 }
+                findViewById<View>(androidx.media3.ui.R.id.exo_next)?.setOnClickListener {
+                    episodeQueue?.next?.let(episodeSelected)
+                }
             }
-            post { enablePreviousButton() }
+            post { updateEpisodeButtons() }
         }
         if (isControllerFullyVisible) {
             findViewById<View>(if (live) androidx.media3.ui.R.id.exo_settings
@@ -356,7 +374,7 @@ private class RemotePlayerView(context: Context, private val live: Boolean) : Pl
                     "focus=${focusTarget(findFocus())}")
             if (isAttachedToWindow) {
                 if (visible) {
-                    post { enablePreviousButton() }
+                    post { updateEpisodeButtons() }
                     // Focus Play/Pause before the newly visible controller is drawn.
                     findViewById<View>(if (live) androidx.media3.ui.R.id.exo_settings
                         else androidx.media3.ui.R.id.exo_play_pause)?.requestFocus()

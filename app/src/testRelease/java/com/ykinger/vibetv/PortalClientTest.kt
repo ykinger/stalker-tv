@@ -662,10 +662,40 @@ class PortalClientTest {
             assertEquals(true, shows.hasMore)
             assertEquals(3, server.requestCount)
             assertEquals("/server/load.php?type=vod&action=get_categories&JsHttpRequest=1-xml", server.takeRequest().path)
-            assertEquals("/server/load.php?type=vod&action=get_ordered_list&category=*&p=1&JsHttpRequest=1-xml",
+            assertEquals("/server/load.php?type=vod&action=get_ordered_list&p=1&JsHttpRequest=1-xml",
                 server.takeRequest().path)
-            assertEquals("/server/load.php?type=vod&action=get_ordered_list&category=*&p=1&JsHttpRequest=1-xml",
+            assertEquals("/server/load.php?type=vod&action=get_ordered_list&p=1&JsHttpRequest=1-xml",
                 server.takeRequest().path)
+        } finally { server.shutdown() }
+    }
+
+    @Test fun allMoviesAndShowsSendSortWithoutCategory() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setBody("""{"js":[{"id":"*","title":"All"}]}"""))
+            repeat(4) { server.enqueue(MockResponse().setBody(
+                """{"js":{"data":[{"id":"2","name":"Show","is_series":1}],"total_items":100,"max_page_items":1}}""")) }
+            val profile = PortalProfile("", server.url("/server/load.php").toString(), "00:1A:79:00:00:01")
+            val repository = StalkerContentRepository(profile, session(profile, "demo-token"))
+            repository.loadPage(ContentKind.SERIES, null, 1, "", "name")
+            repository.loadPage(ContentKind.SERIES, null, 2, "", "name")
+            repository.loadPage(ContentKind.SERIES, null, 1, "", "rating")
+            repository.loadPage(ContentKind.MOVIE, null, 1, "", "rating")
+            server.takeRequest()
+            val first = server.takeRequest().requestUrl!!
+            val second = server.takeRequest().requestUrl!!
+            val rating = server.takeRequest().requestUrl!!
+            val movies = server.takeRequest().requestUrl!!
+            assertEquals("name", first.queryParameter("sortby"))
+            assertEquals("name", second.queryParameter("sortby"))
+            assertEquals("2", second.queryParameter("p"))
+            assertEquals("rating", rating.queryParameter("sortby"))
+            assertEquals(null, first.queryParameter("is_series"))
+            assertEquals(null, first.queryParameter("category"))
+            assertEquals(null, movies.queryParameter("category"))
+            assertEquals("rating", movies.queryParameter("sortby"))
+            assertEquals(null, movies.queryParameter("is_series"))
         } finally { server.shutdown() }
     }
 

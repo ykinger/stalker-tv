@@ -146,15 +146,18 @@ As a viewer, I can recover from a failed stream without restarting the app.
 
 ### LIB-001 — Save favourites
 **Priority:** P1 | **Dependencies:** LIVE-001, MOV-001, SER-001
+**Tier:** Free | **Status:** Backlog
 
 As a viewer, I can favourite channels and titles for quick access.
 
 - I can add/remove favourites and browse them from the sidebar.
 - Favourites survive restart and catalogue refresh using stable provider identifiers.
 - Removed provider content is handled gracefully.
+- Keep the liked list local and scoped to the viewer profile and playlist.
 
 ### LIB-002 — Continue watching
 **Priority:** P1 | **Dependencies:** MOV-001, SER-001, PLAY-001
+**Tier:** Pro | **Status:** Backlog
 
 As a viewer, I can resume movies and episodes from my saved position.
 
@@ -162,6 +165,40 @@ As a viewer, I can resume movies and episodes from my saved position.
 - In-progress titles appear on Home with Resume and Restart choices.
 - Completed titles leave Continue Watching using a documented completion threshold.
 - Resume is offered only when the stream supports seeking.
+- Store progress locally per viewer profile and playlist; live TV is not assumed seekable.
+
+### LIB-003 — Find new episodes of favourite shows
+**Priority:** Future | **Dependencies:** LIB-001, SER-001, BILLING-001
+**Tier:** Pro | **Status:** Backlog
+
+As a viewer, I can see new episodes of my favourite shows separately.
+
+- Compare available episode data when the catalogue is refreshed and show newly
+  discovered episodes in a remote-accessible section.
+- Keep the comparison local and scoped to the viewer profile and playlist.
+- Handle unavailable or incomplete provider episode data without claiming that
+  there are no new episodes. Background notifications are not assumed.
+
+### LIB-004 — View watch history
+**Priority:** Future | **Dependencies:** PLAY-001, BILLING-001
+**Tier:** Pro | **Status:** Backlog
+
+As a viewer, I can see the shows and episodes I have watched.
+
+- Store viewing history locally per profile and playlist, and retain it across restarts.
+- Provide a remote-accessible history list and a confirmed clear-history action.
+- Handle content removed from the provider gracefully.
+
+### FIND-002 — Filter movies and shows by genre
+**Priority:** Future | **Dependencies:** MOV-001, SER-001
+**Tier:** Free | **Status:** Backlog
+
+As a viewer, I can filter movies and shows by available genres.
+
+- Offer remote-accessible genre selection when the provider supplies usable genre data.
+- Do not treat provider categories as genres or guess names for numeric genre IDs.
+- Explain when genre metadata or filtering is unavailable; preserve ordinary browsing.
+- Verify ID-to-name mappings and filtering behavior against supported providers.
 
 ### FIND-001 — Search my catalogue
 **Priority:** P1 | **Dependencies:** LIVE-001, MOV-001, SER-001

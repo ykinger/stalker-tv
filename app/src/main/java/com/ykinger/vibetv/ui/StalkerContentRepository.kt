@@ -45,7 +45,8 @@ internal class StalkerContentRepository(
     override fun categoryKind(categoryId: String): ContentKind? = categoryKinds[categoryId]
 
     private var titles = emptyList<Title>()
-    private var commands = emptyMap<String, String>()
+    private var commands: Map<String, String> = initialChannelIndex.orEmpty()
+        .mapNotNull { entry -> entry.command?.let { entry.id to it } }.toMap()
     private var subtitles = emptyMap<String, List<SubtitleTrack>>()
     private var audioTracks = emptyMap<String, List<AudioTrack>>()
     private var episodeParents = emptyMap<String, EpisodeReference>()
@@ -56,12 +57,6 @@ internal class StalkerContentRepository(
     override fun episodeNumber(id: String): Int? = episodeParents[id]?.number
     private val searchableChannels: List<Pair<ChannelIndexEntry, String>> =
         initialChannelIndex?.map { it to it.name.lowercase(Locale.ROOT) }.orEmpty()
-
-    init {
-        initialChannelIndex?.forEach { entry ->
-            entry.command?.let { commands = commands + (entry.id to it) }
-        }
-    }
 
     private val categoriesMutex = Mutex()
     private val titlesMutex = Mutex()
@@ -164,15 +159,16 @@ internal class StalkerContentRepository(
             if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG, "stage=catalogue.$type page=$page categories=${categories.size}")
             val category = URLEncoder.encode(categoryId ?: "*", "UTF-8")
             val filter = if (kind == ContentKind.CHANNEL) "genre" else "category"
-            // The reference client leaves sortby empty for All. On this portal a
-            // sorted All page contains only the newest kind (series), so Movies
-            // would never receive a row it can display.
+            val categoryFilter = if (kind != ContentKind.CHANNEL && categoryId == null) ""
+                else "$filter=$category&"
+            // Omitting category lets the portal sort All; mixed results are
+            // filtered by kind locally.
             val extras = if (kind == ContentKind.CHANNEL) "&sortby=number&fav=0&search=" else
                 (if (categoryId == null) "" else if (kind == ContentKind.SERIES) "&is_series=1" else "&is_series=0") +
-                    (if (sort.isBlank() || categoryId == null) "" else "&sortby=$sort") +
+                    (if (sort.isBlank()) "" else "&sortby=$sort") +
                     (if (search.isBlank()) "" else "&search=${URLEncoder.encode(search.trim(), "UTF-8")}")
             val response = session.request(
-                "type=$type&action=get_ordered_list&$filter=$category&p=$page$extras&JsHttpRequest=1-xml")
+                "type=$type&action=get_ordered_list&${categoryFilter}p=$page$extras&JsHttpRequest=1-xml")
             // Some portals return js:[] for an empty page instead of an object
             // containing data:[]. Keep the categories so users can select one.
             if (response is JSONArray && response.length() == 0) {

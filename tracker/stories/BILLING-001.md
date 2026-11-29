@@ -100,6 +100,7 @@ prices in the UI. Products must be acknowledged and never consumed.
 - No backend or server-side receipt validation in this slice; entitlement is
   determined on-device from Play Billing with a local cache. A backend can be
   added later if tamper resistance becomes a requirement.
-- No additional Pro features beyond extra profiles and playlists.
+- Future Pro features are tracked separately: new episodes, watch history, and
+  Continue Watching (LIB-003, LIB-004, and LIB-002). They are outside this billing slice.
 - No migration or grandfathering: the app is still in development.
 - Physical-device and real-provider compatibility remain separate release work.

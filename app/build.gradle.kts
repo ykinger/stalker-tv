@@ -12,13 +12,13 @@ val localSettings = Properties().apply {
 fun buildString(value: String) = "\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
 android {
     namespace = "com.ykinger.vibetv"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "com.ykinger.vibetv"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.0-alpha.1"
+        targetSdk = 36
+        versionCode = 6
+        versionName = "0.1.0-alpha.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         listOf("HOST", "MAC", "SERIAL", "ADID", "RANDOM", "HW_VERSION_2", "HANDSHAKE_PREHASH", "PROFILE_PREHASH")
             .forEach { buildConfigField("String", "CAPTURED_$it", buildString("")) }
@@ -57,6 +57,7 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.okhttp)
     implementation(libs.gson)
+    implementation(libs.billing)
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.ui)

@@ -19,7 +19,6 @@ import com.ykinger.vibetv.core.PlaybackSource
 import com.ykinger.vibetv.core.SubtitleTrack
 import com.ykinger.vibetv.core.AudioTrack
 import com.ykinger.vibetv.ui.SamplePlayer
-import com.ykinger.vibetv.ui.EpisodePlayback
 import com.ykinger.vibetv.ui.EpisodeQueue
 import com.ykinger.vibetv.ui.playbackMediaItem
 import com.ykinger.vibetv.ui.playbackMediaSource
@@ -319,14 +318,14 @@ class PlayerRemoteTest {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    @Test fun episodePlaylistEnablesNativeNextAndRestartBeforePrevious() {
+    @Test fun episodeControlsSelectIdsAndRestartBeforePrevious() {
         val clip = PlaybackSource("asset:///big_buck_bunny_sample.mp4", "Episode")
         var queue by mutableStateOf<EpisodeQueue?>(null)
         var selectedId = "episode:2"
         compose.activity.runOnUiThread {
             compose.activity.setContent {
                 SamplePlayer(clip, episodeId = "episode:2", episodeQueue = queue,
-                    episode = true, onEpisodeChanged = { selectedId = it }) {}
+                    episode = true, onEpisodeSelected = { selectedId = it }) {}
             }
         }
         val remote = InstrumentationRegistry.getInstrumentation()
@@ -344,14 +343,12 @@ class PlayerRemoteTest {
             view.player!!.pause()
             view.player!!.seekTo(12_000)
             view.showController()
-            queue = EpisodeQueue("episode:2",
-                EpisodePlayback("episode:1", clip), EpisodePlayback("episode:3", clip))
+            queue = EpisodeQueue("episode:2", "episode:1", "episode:3")
         }
         compose.waitUntil(5_000) {
             var enabled = false
             remote.runOnMainSync {
-                enabled = view.player!!.hasNextMediaItem() && view.player!!.hasPreviousMediaItem() &&
-                    view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next).isEnabled
+                enabled = view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next).isEnabled
             }
             enabled
         }
@@ -361,31 +358,14 @@ class PlayerRemoteTest {
                 view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_play_pause).alpha,
                 nextButton.alpha, 0.01f)
             view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next).performClick()
-            assertEquals("episode:3", view.player!!.currentMediaItem?.mediaId)
             assertEquals("episode:3", selectedId)
-        }
-        remote.runOnMainSync {
-            queue = EpisodeQueue("episode:3",
-                EpisodePlayback("episode:2", clip), EpisodePlayback("episode:4", clip))
-        }
-        compose.waitUntil(5_000) {
-            var ready = false
-            remote.runOnMainSync {
-                ready = view.player!!.hasNextMediaItem() &&
-                    view.player!!.getMediaItemAt(view.player!!.currentMediaItemIndex + 1).mediaId == "episode:4"
-            }
-            ready
-        }
-        remote.runOnMainSync {
-            view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_next).performClick()
-            assertEquals("episode:4", view.player!!.currentMediaItem?.mediaId)
             view.player!!.pause()
             view.player!!.seekTo(12_000)
             view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_prev).performClick()
-            assertEquals("episode:4", view.player!!.currentMediaItem?.mediaId)
+            assertEquals("episode:2", view.player!!.currentMediaItem?.mediaId)
             assertTrue(view.player!!.currentPosition < 1_000)
             view.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_prev).performClick()
-            assertEquals("episode:3", view.player!!.currentMediaItem?.mediaId)
+            assertEquals("episode:1", selectedId)
         }
     }
 }
