@@ -45,7 +45,7 @@ internal data class ScannedVodCategories(
 
 /**
  * Reads every VOD category's first page once. This runs only while the playlist
- * connection is being tested, never while browsing or on ordinary page loads.
+ * connection is being prepared (or a refresh is due), never while browsing.
  */
 internal suspend fun scanVodCategoryKinds(profile: PortalProfile, verified: VerifiedPortal,
     container: AppContainer, onProgress: (scanned: Int, total: Int) -> Unit = { _, _ -> }):
@@ -162,17 +162,26 @@ internal class VodCategoryKindStore(context: Context) {
         return decodeVodCategories(prefs.getString(key, null) ?: return null)
     }
 
+    fun builtAt(profile: PortalProfile): Long? =
+        prefs.getLong("${categoryKindKey(profile)}:builtAt", 0L).takeIf { it > 0L }
+
     fun save(profile: PortalProfile, scan: ScannedVodCategories) {
         val key = categoryKindKey(profile)
         check(prefs.edit()
             .putString(key, encodeCategoryKinds(scan.kinds))
             .putString("$key:categories", encodeVodCategories(scan.categories))
+            .putLong("$key:builtAt", System.currentTimeMillis())
             .commit())
     }
 
     fun saveCategories(profile: PortalProfile, categories: List<Category>) {
         val key = "${categoryKindKey(profile)}:categories"
         check(prefs.edit().putString(key, encodeVodCategories(categories)).commit())
+    }
+
+    fun remove(profile: PortalProfile) {
+        val key = categoryKindKey(profile)
+        check(prefs.edit().remove(key).remove("$key:categories").remove("$key:builtAt").commit())
     }
 
     fun clear() {

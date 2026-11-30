@@ -159,6 +159,16 @@ internal class ChannelIndexStore(directory: File) {
     private fun fileFor(profile: PortalProfile): File =
         File(directory, "${playlistStorageKey(profile)}.jsonl")
 
+    fun builtAt(profile: PortalProfile): Long? = try {
+        fileFor(profile).bufferedReader(Charsets.UTF_8).use { reader ->
+            JSONObject(reader.readLine()).takeIf {
+                it.optInt("version", -1) == INDEX_FORMAT_VERSION
+            }?.optLong("builtAt", 0L)?.takeIf { it > 0L }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     fun load(profile: PortalProfile): List<ChannelIndexEntry>? {
         val file = fileFor(profile)
         if (!file.exists()) return null
@@ -214,8 +224,9 @@ internal class ChannelIndexStore(directory: File) {
 
     fun remove(profile: PortalProfile) {
         val file = fileFor(profile)
-        file.delete()
-        File(directory, "${file.name}.tmp").delete()
+        check(!file.exists() || file.delete())
+        val temporary = File(directory, "${file.name}.tmp")
+        check(!temporary.exists() || temporary.delete())
     }
 
     fun clear() {

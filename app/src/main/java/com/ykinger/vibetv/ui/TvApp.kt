@@ -48,9 +48,9 @@ private val posterLocks = Array(32) { Mutex() }
 
 @Composable
 internal fun TvApp(container: AppContainer, profileName: String, onProfileSettings: () -> Unit,
-    onSwitchProfile: () -> Unit, onPrivacyPolicy: () -> Unit,
+    onSwitchProfile: () -> Unit,
     sessionStatus: StateFlow<PortalSessionStatus> = idlePortalSessionStatus) {
-    ConnectedTvScreen(container, onProfileSettings, profileName, sessionStatus, onSwitchProfile, onPrivacyPolicy)
+    ConnectedTvScreen(container, onProfileSettings, profileName, sessionStatus, onSwitchProfile)
 }
 
 @Composable

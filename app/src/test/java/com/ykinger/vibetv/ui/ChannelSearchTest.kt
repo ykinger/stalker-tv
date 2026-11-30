@@ -32,8 +32,10 @@ class ChannelSearchTest {
                 ChannelIndexEntry("2", "AL | A2 CNN", "10", "http://portal/logo.png", null),
             )
             assertNull(store.load(savedProfile))
+            assertNull(store.builtAt(savedProfile))
             store.save(savedProfile, entries)
             assertEquals(entries, store.load(savedProfile))
+            assertFalse(indexRefreshDue(store.builtAt(savedProfile), System.currentTimeMillis()))
 
             val file = File(directory, "${playlistStorageKey(savedProfile)}.jsonl")
             file.writeText(file.readText().replace("\"count\":2", "\"count\":3"))
@@ -42,6 +44,7 @@ class ChannelSearchTest {
             store.save(savedProfile, entries)
             store.remove(savedProfile)
             assertNull(store.load(savedProfile))
+            assertNull(store.builtAt(savedProfile))
         } finally {
             directory.deleteRecursively()
         }
@@ -125,5 +128,36 @@ class ChannelSearchTest {
         assertEquals(movie, (repository.details(movie.id) as ProviderResult.Success).value)
         val channel = channels.value.titles.single()
         assertEquals("AF AZAM CNN", (repository.details(channel.id) as ProviderResult.Success).value.name)
+    }
+
+    @Test fun vodSearchUsesOneMixedRequestPerPageAndStopsAtReportedEnd() = runBlocking {
+        val requests = mutableListOf<String>()
+        val session = PortalSessionHolder(
+            initialToken = "token",
+            healthQuery = "",
+            transport = { query, _ ->
+                requests += query
+                val secondPage = query.contains("&p=2")
+                val row = JSONObject().put("id", if (secondPage) "2" else "1")
+                    .put("name", if (secondPage) "A Show" else "A Movie")
+                    .put("is_series", if (secondPage) 1 else 0)
+                JSONObject().put("data", JSONArray().put(row))
+                    .put("total_items", 2).put("max_page_items", 1)
+            },
+            refreshSession = { "token" },
+        )
+        val repository = StalkerContentRepository(profile(), session)
+
+        val first = (repository.searchVod("a & b", 1) as ProviderResult.Success).value
+        val second = (repository.searchVod("a & b", 2) as ProviderResult.Success).value
+
+        assertEquals(listOf("movie:1"), first.titles.map { it.id })
+        assertTrue(first.hasMore)
+        assertEquals(listOf("series:2"), second.titles.map { it.id })
+        assertFalse(second.hasMore)
+        assertEquals(2, requests.size)
+        assertTrue(requests.all { it.contains("action=get_ordered_list") && it.contains("search=a+%26+b") })
+        assertTrue(requests[0].contains("&p=1"))
+        assertTrue(requests[1].contains("&p=2"))
     }
 }

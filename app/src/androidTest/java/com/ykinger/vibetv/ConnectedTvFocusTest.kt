@@ -1,12 +1,26 @@
 package com.ykinger.vibetv
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ykinger.vibetv.core.*
 import com.ykinger.vibetv.ui.ConnectedTvScreen
+import com.ykinger.vibetv.ui.SettingsItem
+import com.ykinger.vibetv.ui.SettingsPanel
+import com.ykinger.vibetv.ui.SqliteXtreamVodIndex
 import com.ykinger.vibetv.ui.VodMetadataSource
+import com.ykinger.vibetv.ui.XtreamClient
+import com.ykinger.vibetv.ui.XtreamContentRepository
+import com.ykinger.vibetv.ui.XtreamPlaylist
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,6 +28,186 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ConnectedTvFocusTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun leftFromTopTvCategoryFocusesTvMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.CHANNEL, top = true)
+
+    @Test fun leftFromLowerTvCategoryFocusesTvMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.CHANNEL, top = false)
+
+    @Test fun leftFromTopMovieCategoryFocusesMoviesMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.MOVIE, top = true)
+
+    @Test fun leftFromLowerMovieCategoryFocusesMoviesMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.MOVIE, top = false)
+
+    @Test fun leftFromTopShowCategoryFocusesShowsMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.SERIES, top = true)
+
+    @Test fun leftFromLowerShowCategoryFocusesShowsMenuItem() =
+        leftFromCategoryFocusesSelectedMenu(ContentKind.SERIES, top = false)
+
+    @Test fun leftFromFirstXtreamMovieCategoryFocusesMoviesMenuItem() =
+        leftFromFirstXtreamCategoryFocusesMenu(ContentKind.MOVIE)
+
+    @Test fun leftFromFirstXtreamShowCategoryFocusesShowsMenuItem() =
+        leftFromFirstXtreamCategoryFocusesMenu(ContentKind.SERIES)
+
+    @Test fun preparedXtreamIndexShowsAllForTvMoviesAndShows() {
+        val server = MockWebServer()
+        server.start()
+        val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val repository = XtreamContentRepository(
+            XtreamPlaylist(java.util.UUID.randomUUID().toString(), "Test", null,
+                server.url("/").toString(), "user", "pass"),
+            XtreamClient(OkHttpClient()), SqliteXtreamVodIndex(context))
+        try {
+            server.enqueue(MockResponse().setBody("""[{"category_id":"1","category_name":"Films"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"category_id":"2","category_name":"Series"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"category_id":"3","category_name":"Live"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"stream_id":3,"name":"News","category_id":"3"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"stream_id":1,"name":"Film","category_id":"1"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"series_id":2,"name":"Show","category_id":"2"}]"""))
+            runBlocking { repository.prepareCatalogue { } }
+            compose.setContent { ConnectedTvScreen(AppContainer(repository)) {} }
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("All channels") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasContentDescription("Movies") and hasClickAction()).performClick()
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("All Movies") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasContentDescription("Shows") and hasClickAction()).performClick()
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("All Shows") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
+            org.junit.Assert.assertEquals(6, server.requestCount)
+        } finally {
+            repository.close()
+            server.shutdown()
+        }
+    }
+
+    private fun leftFromFirstXtreamCategoryFocusesMenu(kind: ContentKind) {
+        val server = MockWebServer()
+        server.start()
+        val section = if (kind == ContentKind.MOVIE) "Movies" else "Shows"
+        val repository = XtreamContentRepository(
+            XtreamPlaylist(java.util.UUID.randomUUID().toString(), "Test", null,
+                server.url("/").toString(), "user", "pass"), XtreamClient(OkHttpClient()))
+        try {
+            server.enqueue(MockResponse().setBody("""[{"category_id":"1","category_name":"Live"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"stream_id":3,"name":"News","category_id":"1"}]"""))
+            server.enqueue(MockResponse().setBody("""[{"category_id":"2","category_name":"First $section"}]"""))
+            server.enqueue(MockResponse().setBody(if (kind == ContentKind.MOVIE)
+                """[{"stream_id":5,"name":"A Movie","category_id":"2"}]"""
+                else """[{"series_id":6,"name":"A Show","category_id":"2"}]"""))
+            compose.setContent { ConnectedTvScreen(AppContainer(repository)) {} }
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("Live") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasContentDescription(section) and hasClickAction()).performClick()
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText("First $section") and hasClickAction())
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasText("First $section") and hasClickAction()).requestFocus()
+            compose.onNode(hasText("First $section") and hasClickAction()).assertIsFocused()
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+                .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
+            compose.waitUntil(5_000) {
+                compose.onAllNodes(hasText(section, substring = false) and hasClickAction() and isFocused())
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasContentDescription("Switch profile") and isFocused()).assertDoesNotExist()
+        } finally {
+            repository.close()
+            server.shutdown()
+        }
+    }
+
+    private fun leftFromCategoryFocusesSelectedMenu(kind: ContentKind, top: Boolean) {
+        val section = when (kind) {
+            ContentKind.CHANNEL -> "TV"
+            ContentKind.MOVIE -> "Movies"
+            ContentKind.SERIES -> "Shows"
+            else -> error("Unsupported test kind")
+        }
+        val repository = object : ContentRepository {
+            override suspend fun catalogue() = ProviderResult.Success(Catalogue(
+                listOf(Category("first", "First category"), Category("second", "Second category")),
+                listOf(Title("one", "First title", kind, "first"),
+                    Title("two", "Second title", kind, "second"))))
+            override suspend fun details(id: String): ProviderResult<Title> = ProviderResult.Unsupported
+            override suspend fun seasons(seriesId: String): ProviderResult<List<Season>> = ProviderResult.Unsupported
+            override suspend fun programmes(channelId: String): ProviderResult<List<Programme>> = ProviderResult.Unsupported
+            override suspend fun resolve(id: String): ProviderResult<PlaybackSource> = ProviderResult.Unsupported
+        }
+        compose.setContent { ConnectedTvScreen(AppContainer(repository)) {} }
+        if (kind != ContentKind.CHANNEL)
+            compose.onNode(hasContentDescription(section) and hasClickAction()).performClick()
+        val category = if (top) when (kind) {
+            ContentKind.CHANNEL -> "All channels"
+            ContentKind.MOVIE -> "All Movies"
+            ContentKind.SERIES -> "All Shows"
+            else -> error("Unsupported test kind")
+        } else "Second category"
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasText(category) and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasText(category) and hasClickAction()).requestFocus()
+        compose.onNode(hasText(category) and hasClickAction()).assertIsFocused()
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_LEFT)
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasText(section, substring = false) and hasClickAction() and isFocused())
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onAllNodes(hasText(section, substring = false) and hasClickAction() and isFocused())
+            .assertCountEquals(1)
+        compose.onNode(hasContentDescription("Switch profile") and isFocused()).assertDoesNotExist()
+    }
+
+    @Test fun moviesSettingsIconOpensPanelWithoutLeavingMovies() =
+        settingsIconPreservesSection(ContentKind.MOVIE)
+
+    @Test fun showsSettingsIconOpensPanelWithoutLeavingShows() =
+        settingsIconPreservesSection(ContentKind.SERIES)
+
+    private fun settingsIconPreservesSection(kind: ContentKind) {
+        val section = if (kind == ContentKind.MOVIE) "Movies" else "Shows"
+        var settingsOpened by mutableStateOf(false)
+        val repository = object : ContentRepository {
+            override suspend fun catalogue() = ProviderResult.Success(Catalogue(
+                listOf(Category("comedy", "Comedy")),
+                listOf(Title("item", "A Feature", kind, "comedy"))))
+            override suspend fun details(id: String): ProviderResult<Title> = ProviderResult.Unsupported
+            override suspend fun seasons(seriesId: String): ProviderResult<List<Season>> = ProviderResult.Unsupported
+            override suspend fun programmes(channelId: String): ProviderResult<List<Programme>> = ProviderResult.Unsupported
+            override suspend fun resolve(id: String): ProviderResult<PlaybackSource> = ProviderResult.Unsupported
+        }
+        compose.setContent {
+            val container = remember { AppContainer(repository) }
+            ConnectedTvScreen(container, onProfileSettings = { settingsOpened = true })
+            if (settingsOpened) SettingsPanel("Settings", modal = true,
+                onDismiss = { settingsOpened = false }) {
+                SettingsItem("Playlists") {}
+            }
+        }
+        compose.onNode(hasContentDescription(section) and hasClickAction()).performClick()
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasText("Comedy") and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(hasContentDescription("Settings") and hasClickAction()).performClick()
+        compose.runOnIdle { org.junit.Assert.assertTrue(settingsOpened) }
+        compose.onNodeWithText("Playlists").assertExists()
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        compose.waitUntil(5_000) { !settingsOpened }
+        // Closing the panel returns to the same VOD page, not the obsolete Settings section.
+        compose.onNode(hasText("Comedy") and hasClickAction()).assertExists()
+        compose.onNodeWithText("Playlists").assertDoesNotExist()
+    }
 
     @Test fun movieDetailsDisplayAvailableMetadata() = detailDisplaysAvailableMetadata(ContentKind.MOVIE)
 

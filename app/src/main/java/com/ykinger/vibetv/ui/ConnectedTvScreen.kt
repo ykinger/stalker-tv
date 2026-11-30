@@ -103,7 +103,7 @@ import com.ykinger.vibetv.core.Season
 import com.ykinger.vibetv.core.Programme
 import com.ykinger.vibetv.core.VodCategoryKindSource
 import java.time.ZoneId
-import java.time.LocalDateTime
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -162,9 +162,9 @@ internal fun channelsInGroup(catalogue: Catalogue, group: String?, paged: Boolea
 
 /** The connected experience is guide-first. */
 @Composable
-internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () -> Unit = {},
+internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () -> Unit = {},
     profileName: String = "Profile", sessionStatus: StateFlow<PortalSessionStatus> = idlePortalSessionStatus,
-    onSwitchProfile: () -> Unit = {}, onPrivacyPolicy: () -> Unit = {}) {
+    onSwitchProfile: () -> Unit = {}) {
     val model: CatalogueViewModel = viewModel(
         key = "connected-${System.identityHashCode(container)}",
         factory = viewModelFactory { initializer { CatalogueViewModel(container) } },
@@ -250,6 +250,15 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
     val movieSearchFocus = remember { FocusRequester() }
     val movieSortFocus = remember { FocusRequester() }
     val sortButtonFocus = remember { FocusRequester() }
+
+    fun focusMenuFromCategories() {
+        focusSelectedVodCategory = false
+        focusSelectedChannelCategory = false
+        // Spatial search can hit Switch profile above the first category.
+        // Move focus while the selected menu item is still attached, then expand it.
+        try { menuFocus.requestFocus() } catch (_: IllegalStateException) { }
+        area = "menu"
+    }
 
     fun openSection(item: String) {
         returnToGroups = false
@@ -358,6 +367,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
         val query = search.trim()
         val page = searchVodPage
         if (page < 1) return@LaunchedEffect
+        if (page == 1 && quick is XtreamContentRepository) delay(350)
         searchResults = searchResults.copy(
             movies = searchResults.movies.copy(loading = true, message = null),
             shows = searchResults.shows.copy(loading = true, message = null))
@@ -627,6 +637,29 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
         model.loadSection(ContentKind.CHANNEL, category)
     }
 
+    // Without a completed index, Xtream can only browse a selected category.
+    // Prepared playlists start on local All pages, just like Stalker's All entry.
+    LaunchedEffect(section, state, group, vodCategory, vodTitle) {
+        val xtream = model.repository as? XtreamContentRepository ?: return@LaunchedEffect
+        if (xtream.hasCompleteIndex) return@LaunchedEffect
+        val catalogue = (state as? LoadState.Ready<Catalogue>)?.value ?: return@LaunchedEffect
+        val kind = if (section == "TV") ContentKind.CHANNEL else vodKind ?: return@LaunchedEffect
+        if (kind == ContentKind.CHANNEL && group == null &&
+            model.displaysPage(kind, null, "", "", catalogue)) {
+            catalogue.categories.firstOrNull()?.let {
+                group = it.id
+                model.loadSection(kind, it.id)
+            }
+        } else if (kind != ContentKind.CHANNEL && vodCategory == null && vodTitle == null &&
+            model.displaysPage(kind, null, movieSearch.trim(), movieSort, catalogue)) {
+            catalogue.categories.firstOrNull { it.id.startsWith("${kind.name.lowercase()}:") }?.let {
+                vodCategory = it.id
+                vodCategoryLabel = it.name
+                model.loadSection(kind, it.id, query = movieSearch.trim(), ordering = movieSort)
+            }
+        }
+    }
+
     LaunchedEffect(section, vodCategory, movieSort, area, vodTitle) {
         if (vodKind == null || area != "content" || vodTitle != null) return@LaunchedEffect
         delay(350)
@@ -636,8 +669,11 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
     LaunchedEffect(selectedId, section) {
         val id = selectedId ?: return@LaunchedEffect
         if (section == "TV" && id !in programmes) {
-            val guide = (model.repository.programmes(id) as? ProviderResult.Success)?.value.orEmpty()
-            programmes = programmes + (id to guide)
+            when (val guide = model.repository.programmes(id)) {
+                is ProviderResult.Success -> programmes = programmes + (id to guide.value)
+                ProviderResult.Empty, ProviderResult.Unsupported -> programmes = programmes + (id to emptyList())
+                is ProviderResult.Failure -> Unit
+            }
         }
     }
     LaunchedEffect(vodTitle) {
@@ -716,7 +752,6 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                 (loaded?.let { channelsInGroup(it, group, model.repository is PagedContentRepository).isNotEmpty() } == true ||
                     loaded?.hasMore == true)) guideFocus else null
             "content" -> if (contentHasFocus) null else when (section) {
-                "Settings" -> guideFocus
                 "Search" -> searchFocus
                 "Movies", "Shows" -> if (loaded != null && (vodTitle != null || loaded.titles.any {
                     (portalFilteredVod || it.kind == vodKind) &&
@@ -924,7 +959,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                         modifier = if (item == section) Modifier.focusRequester(menuFocus) else Modifier,
                         icon = icon, compact = compactMenu, height = 44.dp,
                         onClick = {
-                            openSection(item)
+                             if (item == "Settings") onProfileSettings() else openSection(item)
                         })
                 }
             }
@@ -942,14 +977,20 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                         area = "groups"
                 }
                 .onPreviewKeyEvent {
-                    if (vodCategoryHasFocus && it.type == KeyEventType.KeyDown && it.key == Key.DirectionRight) {
-                        openVodCategory(kind, focusedVodCategory)
-                        true
-                    } else false
+                    if (!vodCategoryHasFocus || it.type != KeyEventType.KeyDown) false
+                    else when (it.key) {
+                        Key.DirectionLeft -> { focusMenuFromCategories(); true }
+                        Key.DirectionRight -> { openVodCategory(kind, focusedVodCategory); true }
+                        else -> false
+                    }
                 }
                 .focusGroup()
-                .padding(start = 10.dp, top = 192.dp, end = 10.dp).verticalScroll(rememberScrollState())) {
+                .padding(start = 10.dp, top = 34.dp, end = 10.dp)) {
                 Text(section, color = Color.White, fontSize = 20.sp, modifier = Modifier.padding(12.dp))
+                CenteredScrollArea(Modifier.weight(1f).fillMaxWidth()) {
+                if ((model.repository as? XtreamContentRepository)?.hasCompleteIndex != false ||
+                    (loaded != null && model.displaysPage(kind, vodCategory, movieSearch.trim(), movieSort, loaded.value) &&
+                        loaded.value.categories.isEmpty()))
                 GuideAction(allCategory?.name ?: "All $section", selected = vodCategory == null,
                     modifier = Modifier.onFocusChanged { if (it.isFocused) focusedVodCategory = null }
                         .then(if (vodCategory == null) Modifier.focusRequester(groupsFocus) else Modifier)
@@ -970,6 +1011,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                             openVodCategory(kind, category.id)
                         }
                     }
+                }
             }
             }
         }
@@ -993,16 +1035,19 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 area = "groups"
                         }
                         .onPreviewKeyEvent {
-                            if (channelCategoryHasFocus && it.type == KeyEventType.KeyDown &&
-                                it.key == Key.DirectionRight) {
-                                openChannelCategory(focusedChannelCategory)
-                                true
-                            } else false
+                            if (!channelCategoryHasFocus || it.type != KeyEventType.KeyDown) false
+                            else when (it.key) {
+                                Key.DirectionLeft -> { focusMenuFromCategories(); true }
+                                Key.DirectionRight -> { openChannelCategory(focusedChannelCategory); true }
+                                else -> false
+                            }
                         }
                         .focusGroup()
-                        .padding(start = 10.dp, top = 192.dp, end = 10.dp)
-                        .verticalScroll(rememberScrollState())) {
+                        .padding(start = 10.dp, top = 34.dp, end = 10.dp)) {
                         Text("TV", color = Color.White, fontSize = 20.sp, modifier = Modifier.padding(12.dp))
+                        CenteredScrollArea(Modifier.weight(1f).fillMaxWidth()) {
+                        if ((model.repository as? XtreamContentRepository)?.hasCompleteIndex != false ||
+                            catalogue.categories.isEmpty())
                         GuideAction(allGenre?.name ?: "All channels", group == null,
                             Modifier.onFocusChanged { if (it.isFocused) focusedChannelCategory = null }
                                 .then(if (group == null) Modifier.focusRequester(groupsFocus) else Modifier)) {
@@ -1017,6 +1062,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                     openChannelCategory(category.id)
                                 }
                             }
+                        }
                     }
                     }
                     Column(Modifier.weight(1f).fillMaxHeight()) {
@@ -1033,14 +1079,22 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                 if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG,
                                     "stage=tv.preview.down targetPresent=${firstVisible != null} accepted=$accepted")
                             }) { previewRequested = false; fullScreen = true }
-                        val now = remember { LocalDateTime.now() }
+                        var now by remember { mutableStateOf(ZonedDateTime.now()) }
+                        LaunchedEffect(Unit) {
+                            while (isActive) {
+                                now = ZonedDateTime.now()
+                                delay(30_000)
+                            }
+                        }
+                        val windowStart = now.withMinute((now.minute / 30) * 30).withSecond(0).withNano(0)
+                        val windowEnd = windowStart.plusMinutes(90)
                         Row(Modifier.fillMaxWidth().height(50.dp).background(background), verticalAlignment = Alignment.CenterVertically) {
                             Text(now.format(DateTimeFormatter.ofPattern("EEE, MMM d, h:mm a")),
-                                color = accent, fontSize = 14.sp, modifier = Modifier.width(260.dp).padding(start = 20.dp))
-                            val hour = now.withMinute(0)
+                                color = accent, fontSize = 14.sp, maxLines = 1,
+                                modifier = Modifier.width(266.dp).padding(start = 20.dp))
                             repeat(3) { slot ->
-                                Text(hour.plusMinutes(slot * 30L).format(DateTimeFormatter.ofPattern("h:mm a")),
-                                    color = muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                                Text(windowStart.plusMinutes(slot * 30L).format(DateTimeFormatter.ofPattern("h:mm a")),
+                                     color = muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
                             }
                         }
                         if (visible.isEmpty()) {
@@ -1112,17 +1166,32 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                                         Box(Modifier.size(38.dp).background(cell, RoundedCornerShape(4.dp)), contentAlignment = Alignment.Center) {
                                             Text("TV", color = muted, fontSize = 12.sp)
                                         }
-                                        Text(title.name, maxLines = 1, fontSize = 15.sp,
-                                            color = if (focused) Color.Black else Color.White,
-                                            modifier = Modifier.width(190.dp).padding(start = 12.dp))
-                                        val entries = programmes[title.id].orEmpty().filter { it.end > java.time.Instant.now() }
-                                        repeat(2) { slot ->
-                                            Box(Modifier.weight(1f).fillMaxHeight().padding(2.dp)
-                                                .background(if (focused) focusColor else cell, RoundedCornerShape(4.dp)),
-                                                contentAlignment = Alignment.CenterStart) {
-                                                Text(entries.getOrNull(slot)?.title ?: "No information", fontSize = 14.sp, maxLines = 1,
+                                        Text(title.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp,
+                                             color = if (focused) Color.Black else Color.White,
+                                             modifier = Modifier.width(190.dp).padding(start = 12.dp))
+                                        val entries = programmes[title.id].orEmpty().mapNotNull { programme ->
+                                            guideSpan(programme.start, programme.end, windowStart.toInstant(),
+                                                windowEnd.toInstant())?.let { programme to it }
+                                        }
+                                        BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                                            val timelineWidth = maxWidth
+                                            if (entries.isEmpty()) {
+                                                Text("No information", fontSize = 14.sp, maxLines = 1,
                                                     color = if (focused) Color.Black else muted,
-                                                    modifier = Modifier.padding(start = 12.dp))
+                                                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp))
+                                            }
+                                            entries.forEach { (programme, span) ->
+                                                Box(Modifier.offset(x = timelineWidth * span.startFraction)
+                                                    .width(timelineWidth * span.widthFraction).fillMaxHeight()
+                                                    .padding(1.dp)
+                                                    .background(if (focused) focusColor else cell)
+                                                    .border(1.dp, if (focused) muted else background),
+                                                    contentAlignment = Alignment.CenterStart) {
+                                                    Text(programme.title, fontSize = 14.sp, maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        color = if (focused) Color.Black else muted,
+                                                        modifier = Modifier.padding(horizontal = 8.dp))
+                                                }
                                             }
                                         }
                                     }
@@ -1142,7 +1211,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                         onRetry = if (loaded is LoadState.Message) model::refresh else null,
                         retryModifier = Modifier.focusRequester(guideFocus))
                     if (loaded is LoadState.Message)
-                        Button(onClick = onManagePlaylists) { Text("Manage playlists") }
+                        Button(onClick = onProfileSettings) { Text("Manage playlists") }
                 }
             }
         } else {
@@ -1263,10 +1332,6 @@ internal fun ConnectedTvScreen(container: AppContainer, onManagePlaylists: () ->
                     }
                 } else Text(section, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 when (section) {
-                    "Settings" -> {
-                        GuideAction("Playlists", modifier = Modifier.focusRequester(guideFocus), onClick = onManagePlaylists)
-                        GuideAction("Privacy policy", onClick = onPrivacyPolicy)
-                    }
                     "Search" -> {
                         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1702,6 +1767,8 @@ private fun SearchGroupResult(label: String, state: SearchGroupState, onSelect: 
     onLoadMore: (() -> Unit)? = null) {
     Text(label, color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold,
         modifier = Modifier.padding(top = 8.dp))
+    if (state.loading && state.titles.isEmpty())
+        TvInlineStatus("Preparing $label search results…", loading = true)
     state.message?.let { TvInlineStatus(it, loading = false) }
     val rowState = rememberLazyListState()
     LaunchedEffect(rowState, state.titles.size, state.hasMore, state.loading) {
@@ -1861,6 +1928,7 @@ private fun ChannelPreview(source: PlaybackSource) {
     AndroidView(factory = { viewContext ->
         PlayerView(viewContext).apply {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            useTransparentSubtitles()
             this.player = player
             useController = false
             isFocusable = false

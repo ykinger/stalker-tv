@@ -13,10 +13,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.LifecycleStartEffect
@@ -50,7 +53,15 @@ import kotlinx.coroutines.flow.first
 data class EpisodeQueue(val currentId: String, val previous: String? = null,
     val next: String? = null)
 
-internal fun playbackMediaItem(source: PlaybackSource, id: String = source.uri,
+internal fun playbackFailureMessage(httpStatus: Int?): String = when (httpStatus) {
+    403 -> "The playlist provider denied access to this video (HTTP 403). " +
+        "Check your account or contact your playlist provider."
+    406 -> "The playlist provider refused this video (HTTP 406). " +
+        "Try another title or contact your playlist provider."
+    else -> "Playback failed. Retry or go back."
+}
+
+internal fun playbackMediaItem(source: PlaybackSource, id: String = "playback",
     title: String? = null): MediaItem =
     MediaItem.Builder().setUri(source.uri).setMediaId(id)
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
@@ -85,7 +96,7 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
     val context = LocalContext.current
     val currentEpisodeSelected by rememberUpdatedState(onEpisodeSelected)
     val currentQueue by rememberUpdatedState(episodeQueue)
-    var error by remember(source) { mutableStateOf(false) }
+    var error by remember(source) { mutableStateOf<String?>(null) }
     var resumePlayback by remember(source) { mutableStateOf(true) }
     var playerIsPlaying by remember(source) { mutableStateOf(false) }
     var showTitle by remember(source, title) { mutableStateOf(false) }
@@ -117,8 +128,8 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
         remember(context, source) {
             ExoPlayer.Builder(context).setMediaSourceFactory(mediaSourceFactory).build().apply {
                 if (source.audioTracks.isEmpty())
-                    setMediaItem(playbackMediaItem(source, initialEpisodeId ?: source.uri, title))
-                else setMediaSource(playbackMediaSource(source, initialEpisodeId ?: source.uri,
+                    setMediaItem(playbackMediaItem(source, initialEpisodeId ?: "playback", title))
+                else setMediaSource(playbackMediaSource(source, initialEpisodeId ?: "playback",
                     mediaSourceFactory, title))
                 prepare()
             }
@@ -160,10 +171,10 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                         }}")
                 }
                 override fun onPlayerError(playbackError: PlaybackException) {
-                    error = true
+                    val cause = playbackError.cause
+                    val status = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                    error = playbackFailureMessage(status)
                     if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) {
-                        val cause = playbackError.cause
-                        val status = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                         Log.w(PORTAL_TAG, "stage=playback.player failure=${playbackError.errorCodeName} " +
                             "cause=${cause?.javaClass?.simpleName ?: "none"} " +
                             "http=${status ?: "none"}")
@@ -190,12 +201,12 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
     BackHandler(onBack = onBack)
     Column(Modifier.fillMaxSize().background(Color.Black)
         .semantics { contentDescription = "Full-screen player" }) {
-        if (error) {
+        if (error != null) {
             Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("Playback failed. Retry or go back.")
+                Text(requireNotNull(error))
                 Button(
                     onClick = {
-                        error = false
+                        error = null
                         player.prepare()
                         player.play()
                     }
@@ -217,6 +228,7 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
                         bindPlayer(player)
+                        useTransparentSubtitles()
                         channelUp = onChannelUp
                         channelDown = onChannelDown
                         episodeControls = episode
@@ -247,9 +259,9 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                 onRelease = { it.clearPlayer() },
             )
             if (showTitle && !title.isNullOrBlank()) Text(title,
-                modifier = Modifier.align(Alignment.TopStart).padding(24.dp)
-                    .background(Color.Black.copy(alpha = 0.75f)).padding(12.dp),
-                color = Color.White)
+                modifier = Modifier.align(Alignment.TopStart).padding(36.dp),
+                color = Color.White,
+                style = TextStyle(shadow = Shadow(Color.Black, Offset(2f, 2f), 5f)))
             if (status != null) Text(status, modifier = Modifier.align(Alignment.TopCenter)
                 .background(Color.Black.copy(alpha = 0.8f)).padding(12.dp))
             }
