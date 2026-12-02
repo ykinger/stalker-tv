@@ -8,3 +8,11 @@ work/
 *.jks
 *.keystore
 *.aab
+
+# Local artifacts
+.DS_Store
+.playwright-mcp/
+Screenshots/
+*.xapk
+stbemu.apk
+__pycache__/

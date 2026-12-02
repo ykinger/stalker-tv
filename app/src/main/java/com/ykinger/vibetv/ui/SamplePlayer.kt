@@ -17,6 +17,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -39,7 +40,6 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.DefaultTimeBar
-import androidx.tv.material3.Button
 import androidx.tv.material3.Text
 import com.ykinger.vibetv.R
 import com.ykinger.vibetv.BuildConfig
@@ -60,6 +60,13 @@ internal fun playbackFailureMessage(httpStatus: Int?): String = when (httpStatus
         "Try another title or contact your playlist provider."
     else -> "Playback failed. Retry or go back."
 }
+
+/**
+ * Keep the TV awake while playback is active, including rebuffering. Pausing,
+ * ending, idling, or showing a playback error releases the screen normally.
+ */
+internal fun keepScreenOnDuringPlayback(playWhenReady: Boolean, playbackState: Int): Boolean =
+    playWhenReady && playbackState != Player.STATE_IDLE && playbackState != Player.STATE_ENDED
 
 internal fun playbackMediaItem(source: PlaybackSource, id: String = "playback",
     title: String? = null): MediaItem =
@@ -94,11 +101,15 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
     onEpisodeSelected: (String) -> Unit = {},
     episode: Boolean = false, status: String? = null, onBack: () -> Unit) {
     val context = LocalContext.current
+    val hostView = LocalView.current
     val currentEpisodeSelected by rememberUpdatedState(onEpisodeSelected)
     val currentQueue by rememberUpdatedState(episodeQueue)
     var error by remember(source) { mutableStateOf<String?>(null) }
     var resumePlayback by remember(source) { mutableStateOf(true) }
     var playerIsPlaying by remember(source) { mutableStateOf(false) }
+    // Full-screen video must suppress the TV screensaver. The flag follows the
+    // player rather than the screen so a paused or failed movie can sleep.
+    var keepScreenOn by remember(source) { mutableStateOf(true) }
     var showTitle by remember(source, title) { mutableStateOf(false) }
     val headersByUri = remember(context, source) {
         ConcurrentHashMap<String, Map<String, String>>().apply {
@@ -153,10 +164,15 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
             object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     playerIsPlaying = isPlaying
+                    keepScreenOn = keepScreenOnDuringPlayback(player.playWhenReady, player.playbackState)
                     if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING)
                         Log.d(PORTAL_TAG, "stage=playback.player playing=$isPlaying")
                 }
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    keepScreenOn = keepScreenOnDuringPlayback(playWhenReady, player.playbackState)
+                }
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    keepScreenOn = keepScreenOnDuringPlayback(player.playWhenReady, playbackState)
                     if (playbackState == Player.STATE_ENDED) {
                         currentQueue?.takeIf { it.currentId == player.currentMediaItem?.mediaId }
                             ?.next?.let(currentEpisodeSelected)
@@ -174,10 +190,20 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
                     val cause = playbackError.cause
                     val status = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
                     error = playbackFailureMessage(status)
+                    keepScreenOn = false
                     if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) {
+                        val responseType = (cause as? HttpDataSource.InvalidResponseCodeException)
+                            ?.headerFields?.entries?.firstOrNull { it.key.equals("Content-Type", true) }
+                            ?.value?.firstOrNull()
+                        val request = (cause as? HttpDataSource.InvalidResponseCodeException)?.dataSpec
                         Log.w(PORTAL_TAG, "stage=playback.player failure=${playbackError.errorCodeName} " +
                             "cause=${cause?.javaClass?.simpleName ?: "none"} " +
-                            "http=${status ?: "none"}")
+                            "http=${status ?: "none"} kind=${safePlaybackKind(source.uri)} " +
+                            "catalogueFormat=${safePlaybackFormat(source.uri)} " +
+                            "requestFormat=${request?.uri?.toString()?.let(::safePlaybackFormat) ?: "none"} " +
+                            "responseType=${safeMediaType(responseType)} " +
+                            "range=${if (request == null) "unknown" else if (request.position > 0) "nonzero" else "initial"} " +
+                            "externalAudio=${source.audioTracks.size}")
                     }
                 }
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -197,6 +223,12 @@ fun SamplePlayer(source: PlaybackSource, live: Boolean = false,
             resumePlayback = player.playWhenReady
             player.playWhenReady = false
         }
+    }
+    // Keying the effect on the value makes playback changes recompose, which a
+    // plain SideEffect reading the state would not do.
+    DisposableEffect(hostView, keepScreenOn) {
+        hostView.keepScreenOn = keepScreenOn
+        onDispose { hostView.keepScreenOn = false }
     }
     BackHandler(onBack = onBack)
     Column(Modifier.fillMaxSize().background(Color.Black)

@@ -16,7 +16,7 @@ Each route uses a ViewModel and immutable loading/ready/message state. Provider 
 
 ## Playback
 
-Stream resolution happens when the player route opens. Media3 handles buffering, decoding, track support, standard remote controls, and playback errors. Playback requests carry the headers provided by the repository. The player pauses while the activity is stopped and is released when its composition is disposed.
+Stream resolution happens when the player route opens. Media3 handles buffering, decoding, track support, standard remote controls, and playback errors. Playback requests carry the headers provided by the repository. Full-screen playback keeps the screen on while the player is playing or buffering; pausing, ending, erroring, or leaving playback releases it. The player pauses while the activity is stopped and is released when its composition is disposed.
 
 ## Mock boundaries
 

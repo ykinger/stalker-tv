@@ -11,8 +11,10 @@ only when the guide opens. Enter only a host (optionally with a scheme and port)
 [mock portal](tools/mock-portal/README.md)); serial may be left blank. Saving or selecting a playlist connects
 and opens the guide with channel groups, time slots, and a video preview.
 Select a channel to resolve and preview it, then press OK again for full-screen
-playback. On the next launch, the selected saved playlist reconnects directly to
-the guide; deselect it in Settings to stop automatic connections. If the server is
+playback. Full-screen playback keeps the TV awake while playing or buffering;
+pausing, ending, or leaving playback releases the screen normally. On the next
+launch, the selected saved playlist reconnects directly to the guide; deselect it
+in Settings to stop automatic connections. If the server is
 offline, the app offers retry or playlist management instead of opening the guide.
 The left navigation keeps TV, Movies, Shows and Recordings together. The second
 column shows portal categories for the selected section; Movies and Shows use

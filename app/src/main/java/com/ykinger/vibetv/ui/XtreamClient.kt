@@ -59,7 +59,6 @@ internal class XtreamClient(private val client: OkHttpClient) {
             val body = requireNotNull(response.body)
             require(body.contentLength() <= maxBytes) { "Catalogue exceeds response limit" }
             onStart()
-            if (BuildConfig.DEBUG) debugResponseBody(response.peekBody(RESPONSE_PREVIEW_CHARS.toLong()).string())
             val limited = object : ForwardingSource(body.source()) {
                 private var count = 0L
                 override fun read(sink: Buffer, byteCount: Long): Long {
@@ -127,7 +126,6 @@ internal class XtreamClient(private val client: OkHttpClient) {
                     source.request(MAX_DETAIL_BYTES + 1)
                     require(source.buffer.size <= MAX_DETAIL_BYTES)
                     val text = source.readUtf8()
-                    debugResponseBody(text)
                     when (text.trimStart().firstOrNull()) {
                         '[' -> JSONArray(text)
                         '{' -> JSONObject(text)
@@ -158,7 +156,6 @@ internal class XtreamClient(private val client: OkHttpClient) {
                         if (source.buffer.size > MAX_AUTH_BYTES) return@execute XtreamVerification.Unavailable
                         source.readByteArray()
                     }
-                    debugResponseBody(bytes.toString(Charsets.UTF_8))
                     val account = JSONObject(bytes.toString(Charsets.UTF_8)).optJSONObject("user_info")
                         ?: return@execute XtreamVerification.Unavailable
                     val auth = account.optString("auth")
@@ -172,7 +169,7 @@ internal class XtreamClient(private val client: OkHttpClient) {
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            debugLog("VERIFY ERROR", error.stackTraceToString())
+            debugLog("VERIFY ERROR", error.javaClass.simpleName)
             XtreamVerification.Unavailable
         }
     }
@@ -203,7 +200,9 @@ internal class XtreamClient(private val client: OkHttpClient) {
 
     private suspend fun <T> executeOnce(request: Request, largeIndex: Boolean = false, parse: (Response) -> T): T =
         suspendCancellableCoroutine { continuation ->
-            debugLog("REQUEST", "${request.method} ${request.url}\n${rawHeaders(request.headers)}")
+            val action = request.url.queryParameter("action")
+                ?.takeIf { it.matches(Regex("[a-z_]{1,40}")) } ?: "verify"
+            debugLog("REQUEST", "method=${request.method} action=$action")
             val builder = client.newBuilder().followRedirects(false).followSslRedirects(false)
             if (largeIndex) builder.callTimeout(10, TimeUnit.MINUTES).readTimeout(90, TimeUnit.SECONDS)
             val call = builder
@@ -211,22 +210,19 @@ internal class XtreamClient(private val client: OkHttpClient) {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    debugLog("NETWORK ERROR", e.stackTraceToString())
+                    debugLog("NETWORK ERROR", e.javaClass.simpleName)
                     if (continuation.isActive) continuation.resumeWithException(TransportFailure(e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         val result = response.use {
-                            debugLog("RESPONSE", "${it.protocol} ${it.code} ${it.message}\n${rawHeaders(it.headers)}")
-                            if (!it.isSuccessful && BuildConfig.DEBUG) {
-                                debugResponseBody(it.peekBody(RESPONSE_PREVIEW_CHARS.toLong() + 1).string())
-                            }
+                            debugLog("RESPONSE", "status=${it.code} type=${safeMediaType(it.header("Content-Type"))}")
                             parse(it)
                         }
                         continuation.resumeWith(Result.success(result))
                     } catch (error: Exception) {
-                        debugLog("RESPONSE ERROR", error.stackTraceToString())
+                        debugLog("RESPONSE ERROR", error.javaClass.simpleName)
                         if (continuation.isActive) continuation.resumeWithException(error)
                     }
                 }
@@ -239,19 +235,6 @@ internal class XtreamClient(private val client: OkHttpClient) {
         const val MAX_DETAIL_BYTES = 8L * 1024L * 1024L
         const val MAX_CATALOGUE_ROWS = 100_000
         const val MAX_FIELD_CHARS = 8192
-        const val RESPONSE_PREVIEW_CHARS = 4096
-        const val RESPONSE_PREVIEW_LINES = 5
-
-        fun rawHeaders(headers: okhttp3.Headers): String =
-            (0 until headers.size).joinToString("\n") { "${headers.name(it)}: ${headers.value(it)}" }
-
-        fun debugResponseBody(body: String) {
-            if (!BuildConfig.DEBUG) return
-            val preview = body.take(RESPONSE_PREVIEW_CHARS)
-                .lineSequence().take(RESPONSE_PREVIEW_LINES).joinToString("\n")
-            debugLog("RESPONSE BODY (first $RESPONSE_PREVIEW_LINES lines, max $RESPONSE_PREVIEW_CHARS chars)", preview)
-        }
-
         fun debugLog(label: String, value: String) {
             if (!BuildConfig.DEBUG) return
             // Logcat truncates long messages; split text into numbered chunks.

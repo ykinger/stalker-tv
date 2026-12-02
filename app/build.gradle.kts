@@ -17,8 +17,8 @@ android {
         applicationId = "com.ykinger.vibetv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.1.0-alpha.3"
+        versionCode = 10
+        versionName = "0.1.0-alpha.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         listOf("HOST", "MAC", "SERIAL", "ADID", "RANDOM", "HW_VERSION_2", "HANDSHAKE_PREHASH", "PROFILE_PREHASH")
             .forEach { buildConfigField("String", "CAPTURED_$it", buildString("")) }

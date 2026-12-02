@@ -29,7 +29,7 @@ This describes the current VibeTV implementation, not a universal Stalker API sp
 
    The exact profile parameters can differ for the explicitly configured debug captured-identity path.
 
-3. **Prepare the playlist:** on initial add, the app downloads `type=vod&action=get_categories&JsHttpRequest=1-xml`, then probes the first page of each non-`*` category with `type=vod&action=get_ordered_list&category=<id>&genre=0&sortby=&p=1&JsHttpRequest=1-xml`. It classifies using returned `is_series` flags; unclassified categories stay unclassified. In parallel it downloads `type=itv&action=get_all_channels&genre=*&JsHttpRequest=1-xml` for the local channel search index.
+3. **Prepare the playlist:** on initial add, the app downloads `type=vod&action=get_categories&JsHttpRequest=1-xml`, then probes the first page of each non-`*` category with `type=vod&action=get_ordered_list&category=<id>&genre=0&sortby=&p=1&JsHttpRequest=1-xml`. It classifies using returned `is_series` flags; unclassified categories stay unclassified. Each completed probe is checkpointed, so an interrupted scan resumes with only the unchecked categories. A probe is retried once after a timeout or server error; three consecutive failures stop the scan until the next connection, and HTTP 429 stops it immediately. In parallel it downloads `type=itv&action=get_all_channels&genre=*&JsHttpRequest=1-xml` for the local channel search index.
 
    ```json
    {"js":[{"id":"10","title":"Example Movies"}]}
@@ -41,7 +41,7 @@ This describes the current VibeTV implementation, not a universal Stalker API sp
    {"js":{"data":[{"id":"1","name":"Example Channel","tv_genre_id":"2","cmd":"<channel-command>"}]}}
    ```
 
-4. The initial add also requests first-page ITV and VOD totals with `get_ordered_list`, respectively `genre=*` and `category=*`. The connection screen then shows the processed result. Subsequent connections reuse each saved channel index and category scan until its last successful build is at least 24 hours old. **Refresh channels** forces the channel index; **Refresh playlist** forces both. Failed refreshes retain the previous index or category scan and do not advance its successful-build time.
+4. A playlist whose login verifies is saved before category and channel preparation starts, so a timeout during preparation cannot discard it. The initial add also requests first-page ITV and VOD totals with `get_ordered_list`, respectively `genre=*` and `category=*`; those counts are optional. The connection screen then shows the processed result. Subsequent connections reuse each saved channel index and category scan until its last successful build is at least 24 hours old. **Refresh channels** forces the channel index; **Refresh playlist** forces both. Failed refreshes retain the previous index or category scan and do not advance its successful-build time. An interrupted category scan keeps its checkpoint and resumes on the next connection.
 
 ## Live TV / guide
 

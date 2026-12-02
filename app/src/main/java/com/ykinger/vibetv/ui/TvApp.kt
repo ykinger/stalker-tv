@@ -27,8 +27,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.material3.Card
-import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.Text
 import com.ykinger.vibetv.AppContainer
 import com.ykinger.vibetv.R
@@ -56,9 +54,8 @@ internal fun TvApp(container: AppContainer, profileName: String, onProfileSettin
 @Composable
 internal fun PosterCard(title: Title, modifier: Modifier = Modifier, showDetails: Boolean = true,
     onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = modifier.then(if (showDetails) Modifier else
-        Modifier.semantics { contentDescription = title.name }),
-        scale = CardDefaults.scale(focusedScale = 1.04f)) {
+    TouchCard(onClick = onClick, modifier = modifier.then(if (showDetails) Modifier else
+        Modifier.semantics { contentDescription = title.name })) {
         Column {
             Artwork(title, Modifier.fillMaxWidth().aspectRatio(if (title.kind == ContentKind.CHANNEL) 2.3f else 0.70f))
             if (showDetails) {

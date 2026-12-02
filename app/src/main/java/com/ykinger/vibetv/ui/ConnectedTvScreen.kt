@@ -20,6 +20,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -59,6 +63,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -84,9 +90,6 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
-import androidx.tv.material3.Button
-import androidx.tv.material3.Card
-import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
 import com.ykinger.vibetv.AppContainer
@@ -241,6 +244,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
     val portalFilteredVod = model.repository is PagedContentRepository
     val categoryKinds = model.repository as? VodCategoryKindSource
     val navigationVisible = remember { MutableTransitionState(true) }
+    val menuScroll = rememberScrollState()
     val guideFocus = remember { FocusRequester() }
     val previewFocus = remember { FocusRequester() }
     val guideListState = key(group) { rememberLazyListState() }
@@ -878,6 +882,14 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
             easing = FastOutSlowInEasing), shrinkTowards = Alignment.Start) +
         fadeOut(animationSpec = tween(navigationAnimationMillis / 2,
             delayMillis = navigationAnimationMillis / 2))
+    val closeVodDetails = {
+        vodTitle = null; focusedEpisodeIndex = -1
+        if (highlightedMovieId != null) {
+            area = "content"; returnToVodBrowse = true
+        } else {
+            area = "groups"; returnToGroups = true
+        }
+    }
     BackHandler(area != "menu") {
         if (movieSortOpen) {
             movieSortOpen = false
@@ -891,12 +903,7 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
             "guide" -> area = "groups"
             "groups" -> area = "menu"
             "content" -> if (vodTitle != null) {
-                    vodTitle = null; focusedEpisodeIndex = -1
-                    if (highlightedMovieId != null) {
-                        area = "content"; returnToVodBrowse = true
-                    } else {
-                        area = "groups"; returnToGroups = true
-                    }
+                    closeVodDetails()
                 }
                 else area = if (section == "Movies" || section == "Shows") "groups" else "menu"
         }
@@ -913,6 +920,9 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
                     !focusSelectedVodCategory && !focusSelectedChannelCategory) area = "menu"
             }
             .focusGroup()
+            // The seven actions plus the profile header exceed landscape phone height.
+            // Keep the menu's normal Up/Down focus order while allowing touch swipes.
+            .verticalScroll(menuScroll)
             .padding(if (compactMenu) 8.dp else 10.dp),
                 verticalArrangement = Arrangement.spacedBy(if (compactMenu) 6.dp else 8.dp)) {
                 Image(
@@ -990,12 +1000,13 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
                 CenteredScrollArea(Modifier.weight(1f).fillMaxWidth()) {
                 if ((model.repository as? XtreamContentRepository)?.hasCompleteIndex != false ||
                     (loaded != null && model.displaysPage(kind, vodCategory, movieSearch.trim(), movieSort, loaded.value) &&
-                        loaded.value.categories.isEmpty()))
-                GuideAction(allCategory?.name ?: "All $section", selected = vodCategory == null,
-                    modifier = Modifier.onFocusChanged { if (it.isFocused) focusedVodCategory = null }
-                        .then(if (vodCategory == null) Modifier.focusRequester(groupsFocus) else Modifier)
-                    ) {
-                        openVodCategory(kind, null)
+                        loaded.value.categories.isEmpty())) {
+                    GuideAction(allCategory?.name ?: "All $section", selected = vodCategory == null,
+                        modifier = Modifier.onFocusChanged { if (it.isFocused) focusedVodCategory = null }
+                            .then(if (vodCategory == null) Modifier.focusRequester(groupsFocus) else Modifier)
+                        ) {
+                            openVodCategory(kind, null)
+                        }
                     }
                 loaded?.value?.categories
                     ?.filter { category ->
@@ -1047,11 +1058,12 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
                         Text("TV", color = Color.White, fontSize = 20.sp, modifier = Modifier.padding(12.dp))
                         CenteredScrollArea(Modifier.weight(1f).fillMaxWidth()) {
                         if ((model.repository as? XtreamContentRepository)?.hasCompleteIndex != false ||
-                            catalogue.categories.isEmpty())
-                        GuideAction(allGenre?.name ?: "All channels", group == null,
-                            Modifier.onFocusChanged { if (it.isFocused) focusedChannelCategory = null }
-                                .then(if (group == null) Modifier.focusRequester(groupsFocus) else Modifier)) {
-                            openChannelCategory(null)
+                            catalogue.categories.isEmpty()) {
+                            GuideAction(allGenre?.name ?: "All channels", group == null,
+                                Modifier.onFocusChanged { if (it.isFocused) focusedChannelCategory = null }
+                                    .then(if (group == null) Modifier.focusRequester(groupsFocus) else Modifier)) {
+                                openChannelCategory(null)
+                            }
                         }
                         catalogue.categories
                             .filterNot { it.id == "*" }
@@ -1225,7 +1237,29 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
                         (portalFilteredVod || vodCategory == null || it.categoryId == vodCategory) }
                     ?.let { titles -> titles.firstOrNull { it.id == highlightedMovieId } ?: titles.firstOrNull() }
             } else null
-            Box(Modifier.weight(1f).fillMaxHeight()) {
+            Box(Modifier.weight(1f).fillMaxHeight().then(
+                if (vodTitle != null && vodBrowsing) Modifier.pointerInput(vodTitle?.id, highlightedMovieId) {
+                    val edge = 48.dp.toPx()
+                    val distanceToBack = 96.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        if (down.position.x > edge) return@awaitEachGesture
+                        var distance = 0f
+                        val dragStart = awaitHorizontalTouchSlopOrCancellation(down.id) { change, over ->
+                            if (over > 0f) {
+                                distance = over
+                                change.consume()
+                            }
+                        } ?: return@awaitEachGesture
+                        // Vertical details scrolling and leftward episode swipes are not Back.
+                        if (distance <= 0f) return@awaitEachGesture
+                        val completed = horizontalDrag(dragStart.id) { change ->
+                            distance += change.positionChange().x
+                            change.consume()
+                        }
+                        if (completed && distance >= distanceToBack) closeVodDetails()
+                    }
+                } else Modifier)) {
             if (vodBackdrop?.artworkKey != null) {
                 Box(Modifier.fillMaxWidth().height(if (vodTitle != null) 500.dp else 355.dp)) {
                     Artwork(vodBackdrop, Modifier.fillMaxSize())
@@ -1525,16 +1559,11 @@ internal fun ConnectedTvScreen(container: AppContainer, onProfileSettings: () ->
                                         }
                                     }
                                 }
-                                item(key = "back") {
-                                    GuideAction("Back to $section", modifier = Modifier.width(220.dp)) {
-                                        vodTitle = null; focusedEpisodeIndex = -1
-                                        if (highlightedMovieId != null) {
-                                            area = "content"; returnToVodBrowse = true
-                                        } else {
-                                            area = "groups"; returnToGroups = true
-                                        }
-                                    }
-                                }
+                                 item(key = "back") {
+                                     GuideAction("Back to $section", modifier = Modifier.width(220.dp)) {
+                                        closeVodDetails()
+                                     }
+                                 }
                             }
                         } else {
                             val allTitles = loaded.value.titles.filter { portalFilteredVod || it.kind == kind }
@@ -1834,8 +1863,7 @@ private fun SearchResultCard(title: Title, onFocus: () -> Unit, onClick: () -> U
 
 @Composable
 private fun EpisodePoster(episode: Title, number: Int, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = modifier.semantics { contentDescription = "Episode $number: ${episode.name}" },
-        scale = CardDefaults.scale(focusedScale = 1.04f)) {
+    TouchCard(onClick = onClick, modifier = modifier.semantics { contentDescription = "Episode $number: ${episode.name}" }) {
         Column {
             Artwork(episode, Modifier.fillMaxWidth().aspectRatio(1.7f))
             Text(episode.name, modifier = Modifier.fillMaxWidth().padding(8.dp),

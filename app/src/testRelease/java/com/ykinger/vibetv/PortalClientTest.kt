@@ -15,6 +15,7 @@ import com.ykinger.vibetv.ui.posterAddress
 import com.ykinger.vibetv.ui.playbackAddress
 import com.ykinger.vibetv.ui.portalErrorKind
 import com.ykinger.vibetv.ui.scanVodCategoryKinds
+import com.ykinger.vibetv.ui.VodCategoryScanCheckpoint
 import com.ykinger.vibetv.ui.classifyVodCategory
 import com.ykinger.vibetv.ui.encodeCategoryKinds
 import com.ykinger.vibetv.ui.decodeCategoryKinds
@@ -48,7 +49,9 @@ import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.runBlocking
 
@@ -85,6 +88,8 @@ class PortalClientTest {
             assertEquals(listOf("*" to "All", "10" to "Mixed", "20" to "Shows", "30" to "Empty"),
                 result.categories.map { it.id to it.name })
             assertEquals(listOf(0 to 3, 1 to 3, 2 to 3, 3 to 3), progress)
+            assertEquals(setOf("10", "20", "30"), result.checked)
+            assertTrue(result.complete)
             assertEquals("get_categories", server.takeRequest().requestUrl?.queryParameter("action"))
             listOf("10", "20", "30").forEach { category ->
                 val request = server.takeRequest().requestUrl!!
@@ -92,6 +97,71 @@ class PortalClientTest {
                 assertEquals("1", request.queryParameter("p"))
                 assertEquals(null, request.queryParameter("is_series"))
             }
+        } finally { server.shutdown() }
+    }
+
+    @Test fun categoryScanResumesWithoutRepeatingCheckedCategories() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setBody("""{"js":[
+                {"id":"*","title":"All"},{"id":"10","title":"Mixed"},
+                {"id":"20","title":"Shows"},{"id":"30","title":"Movies"}]}"""))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"is_series":"1"}]}}"""))
+            val profile = PortalProfile("serial", server.url("/server/load.php").toString(),
+                "00:1A:79:00:00:01")
+            val verified = VerifiedPortal(profile.host, "demo-token", null)
+            val checkpoint = VodCategoryScanCheckpoint(
+                categories = listOf(Category("*", "All"), Category("10", "Mixed"),
+                    Category("20", "Shows"), Category("30", "Movies")),
+                kinds = mapOf("10" to ContentKind.MOVIE, "30" to ContentKind.SERIES),
+                checked = setOf("10", "30"),
+            )
+            val checkpoints = mutableListOf<VodCategoryScanCheckpoint>()
+            val progress = mutableListOf<Pair<Int, Int>>()
+
+            val result = scanVodCategoryKinds(profile, verified, AppContainer(), checkpoint,
+                onCheckpoint = { checkpoints += it }) { done, total ->
+                progress += done to total
+            }
+
+            assertEquals(mapOf("10" to ContentKind.MOVIE, "20" to ContentKind.SERIES,
+                "30" to ContentKind.SERIES), result.kinds)
+            assertEquals(setOf("10", "20", "30"), result.checked)
+            assertTrue(result.complete)
+            assertEquals(listOf(2 to 3, 3 to 3), progress)
+            assertEquals(2, server.requestCount)
+            server.takeRequest()
+            assertEquals("20", server.takeRequest().requestUrl?.queryParameter("category"))
+            assertEquals(setOf("10", "20", "30"), checkpoints.last().checked)
+        } finally { server.shutdown() }
+    }
+
+    @Test fun categoryScanKeepsProgressWhenAProbeKeepsFailing() = runBlocking {
+        val server = MockWebServer()
+        server.start()
+        try {
+            server.enqueue(MockResponse().setBody(
+                """{"js":[{"id":"10","title":"Slow"},{"id":"20","title":"Shows"}]}"""))
+            server.enqueue(MockResponse().setResponseCode(503))
+            server.enqueue(MockResponse().setResponseCode(503))
+            server.enqueue(MockResponse().setBody("""{"js":{"data":[{"is_series":"1"}]}}"""))
+            val profile = PortalProfile("serial", server.url("/server/load.php").toString(),
+                "00:1A:79:00:00:01")
+            val verified = VerifiedPortal(profile.host, "demo-token", null)
+            val checkpoints = mutableListOf<VodCategoryScanCheckpoint>()
+            val progress = mutableListOf<Pair<Int, Int>>()
+
+            val result = scanVodCategoryKinds(profile, verified, AppContainer(),
+                onCheckpoint = { checkpoints += it }) { done, total ->
+                progress += done to total
+            }
+
+            assertEquals(mapOf("20" to ContentKind.SERIES), result.kinds)
+            assertEquals(setOf("20"), result.checked)
+            assertFalse(result.complete)
+            assertEquals(listOf(0 to 2, 1 to 2, 2 to 2), progress)
+            assertEquals(setOf("20"), checkpoints.last().checked)
         } finally { server.shutdown() }
     }
 

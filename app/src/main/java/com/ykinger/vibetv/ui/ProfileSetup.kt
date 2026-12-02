@@ -32,7 +32,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import androidx.tv.material3.Button
 import androidx.tv.material3.Text
 import java.net.URI
 import java.net.NetworkInterface
@@ -60,6 +59,7 @@ import com.ykinger.vibetv.AppContainer
 import com.ykinger.vibetv.TvApplication
 import com.ykinger.vibetv.core.Category
 import com.ykinger.vibetv.core.ContentKind
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okio.Buffer
@@ -325,7 +325,7 @@ internal fun vodHeaders(profile: PortalProfile, token: String?): Map<String, Str
 }
 
 internal fun portalRequest(profile: PortalProfile, query: String, token: String? = null,
-    container: AppContainer = AppContainer()): Any {
+    container: AppContainer = AppContainer(), clientOverride: OkHttpClient? = null): Any {
     // Routine diagnostics remain sanitized. A dedicated debug-only wire stream is
     // enabled below for episode/detail and VOD create_link troubleshooting.
     val params = "https://localhost/?$query".toHttpUrl()
@@ -360,7 +360,8 @@ internal fun portalRequest(profile: PortalProfile, query: String, token: String?
                 // are intentionally excluded from this diagnostic stream.
                 logWireChunks(requestId, "request.body", "<empty: GET request>")
             }
-            val client = if (type == "stb") container.handshakeClient else container.portalClient
+            val client = clientOverride
+                ?: if (type == "stb") container.handshakeClient else container.portalClient
             client.newCall(request).execute().use { response ->
                 val status = response.code
                 wireRequestId?.let { requestId ->
@@ -600,6 +601,7 @@ fun ProfileSetup() {
     var indexingChannels by remember { mutableStateOf(false) }
     var indexedChannels by remember { mutableIntStateOf(0) }
     var channelIndexNotice by remember { mutableStateOf<String?>(null) }
+    var processedNotice by remember { mutableStateOf<String?>(null) }
     var reconnectProfile by remember { mutableStateOf<PortalProfile?>(null) }
     var reconnectRefreshCategories by remember { mutableStateOf(false) }
     var reconnectRefreshChannels by remember { mutableStateOf(false) }
@@ -607,6 +609,8 @@ fun ProfileSetup() {
     var processedName by remember { mutableStateOf("") }
     var editingIndex by remember { mutableIntStateOf(-1) }
     var confirmingDelete by remember { mutableStateOf(false) }
+    var editingViewerIndex by remember { mutableIntStateOf(-1) }
+    var confirmingViewerDelete by remember { mutableStateOf(false) }
     var editName by remember { mutableStateOf("") }
     var editHost by remember { mutableStateOf("") }
     var editMac by remember { mutableStateOf("") }
@@ -667,18 +671,46 @@ fun ProfileSetup() {
             }
         }
     }
-    /** Replace the map only after every category probe completes successfully. */
+    /**
+     * Keep checkpoints while a scan runs and replace the completed map only when
+     * every category probe finishes. An interrupted scan resumes on the next
+     * connection instead of starting over.
+     */
     suspend fun scanAndStoreCategoryKinds(profile: PortalProfile,
         verified: VerifiedPortal): ScannedVodCategories {
         scanningCategories = true
         scannedCategories = 0
         totalCategories = 0
         return try {
-            val scanned = scanVodCategoryKinds(profile, verified, container) { done, total ->
-                scannedCategories = done
-                totalCategories = total
+            val resume = try {
+                withContext(Dispatchers.IO) { categoryStore.loadCheckpoint(profile) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
             }
-            withContext(Dispatchers.IO) { categoryStore.save(profile, scanned) }
+            resume?.let {
+                scannedCategories = it.checked.size
+                totalCategories = maxOf(totalCategories, it.checked.size)
+            }
+            val scanned = scanVodCategoryKinds(
+                profile = profile,
+                verified = verified,
+                container = container,
+                resume = resume,
+                onCheckpoint = { checkpoint ->
+                    withContext(Dispatchers.IO) { categoryStore.saveCheckpoint(profile, checkpoint) }
+                },
+                onProgress = { done, total ->
+                    scannedCategories = done
+                    totalCategories = total
+                },
+            )
+            withContext(Dispatchers.IO) {
+                if (scanned.complete) categoryStore.save(profile, scanned)
+                else categoryStore.saveCheckpoint(profile,
+                    VodCategoryScanCheckpoint(scanned.categories, scanned.kinds, scanned.checked))
+            }
             scanned
         } finally {
             scanningCategories = false
@@ -754,6 +786,7 @@ fun ProfileSetup() {
         indexingChannels = false
         indexedChannels = 0
         channelIndexNotice = null
+        processedNotice = null
         reconnectProfile = profile
         reconnectRefreshCategories = refreshCategoryMap
         reconnectRefreshChannels = refreshChannels
@@ -781,17 +814,21 @@ fun ProfileSetup() {
                 if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG, "stage=playlist.connect verified=true")
                 val stored = try {
                     withContext(Dispatchers.IO) {
-                        categoryStore.load(profile).orEmpty() to categoryStore.loadCategories(profile)
+                        Triple(categoryStore.load(profile), categoryStore.loadCategories(profile),
+                            categoryStore.loadCheckpoint(profile))
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    emptyMap<String, ContentKind>() to null
+                    Triple<Map<String, ContentKind>?, List<Category>?, VodCategoryScanCheckpoint?>(
+                        null, null, null)
                 }
-                sessionCategoryKinds = stored.first
+                val completedKinds = stored.first
+                val categoryCheckpoint = stored.third
+                sessionCategoryKinds = completedKinds ?: categoryCheckpoint?.kinds.orEmpty()
                 sessionVodCategories = stored.second
-                val refreshCategories = refreshCategoryMap ||
-                    stored.first.isEmpty() && stored.second == null ||
+                val refreshCategories = refreshCategoryMap || categoryCheckpoint != null ||
+                    completedKinds == null && stored.second == null ||
                     indexRefreshDue(withContext(Dispatchers.IO) { categoryStore.builtAt(profile) },
                         System.currentTimeMillis())
                 if (refreshCategories) {
@@ -814,8 +851,13 @@ fun ProfileSetup() {
                         }
                         val scan = categories.await()
                         if (scan != null) {
-                            sessionCategoryKinds = scan.kinds
+                            // A partial scan adds the categories it just checked but
+                            // keeps previous labels for categories it has not reached.
+                            sessionCategoryKinds = if (scan.complete) scan.kinds
+                            else completedKinds.orEmpty() + scan.kinds
                             sessionVodCategories = scan.categories
+                            if (!scan.complete) refreshNotice =
+                                "Connected. Category preparation will continue on the next connection or refresh."
                         } else {
                             refreshNotice = "Connected, but playlist categories could not be refreshed."
                         }
@@ -892,7 +934,8 @@ fun ProfileSetup() {
         finally { loadingProfiles = false }
     }
     LaunchedEffect(screen, busy, loadingProfiles) {
-        if (screen != "home" && !confirmingDelete && !(screen == "connecting" && busy)) {
+        if (screen != "home" && !confirmingDelete && !confirmingViewerDelete &&
+            !(screen == "connecting" && busy)) {
             withFrameNanos { }
             // Connection and playlist loading can replace the screen before its
             // first focus target is attached. Do not crash during that transition.
@@ -952,6 +995,14 @@ fun ProfileSetup() {
                 "settings"
             } else if (settingsReturnScreen == "home" && sessionToken == null && xtreamConnected == null) "landing"
             else settingsReturnScreen
+            "profiles" -> "mainSettings"
+            "profile" -> if (confirmingViewerDelete) {
+                confirmingViewerDelete = false
+                "profile"
+            } else {
+                editingViewerIndex = -1
+                "profiles"
+            }
             "mainSettings" -> if (settingsOrigin == "home" &&
                 sessionToken == null && xtreamConnected == null) "landing" else settingsOrigin
             "form", "xtreamForm" -> "playlistScope"
@@ -971,6 +1022,7 @@ fun ProfileSetup() {
     }
     LaunchedEffect(screen) {
         if (screen != "settings") confirmingDelete = false
+        if (screen != "profile") confirmingViewerDelete = false
     }
     if (screen == "demo") {
         BackHandler { screen = "viewerChooser" }
@@ -985,11 +1037,11 @@ fun ProfileSetup() {
     }
     val activeXtream = xtreamConnected
     val settingsOverHome = settingsOrigin == "home" &&
-        (screen == "mainSettings" || screen == "settings" ||
-            (screen == "privacy" && privacyReturnScreen == "mainSettings"))
+        (screen == "mainSettings" || screen == "settings" || screen == "profiles" ||
+            screen == "profile" || (screen == "privacy" && privacyReturnScreen == "mainSettings"))
     val settingsOverDemo = settingsOrigin == "demo" &&
-        (screen == "mainSettings" || screen == "settings" ||
-            (screen == "privacy" && privacyReturnScreen == "mainSettings"))
+        (screen == "mainSettings" || screen == "settings" || screen == "profiles" ||
+            screen == "profile" || (screen == "privacy" && privacyReturnScreen == "mainSettings"))
     if (settingsOverDemo) {
         val demoContainer = remember { com.ykinger.vibetv.AppContainer(com.ykinger.vibetv.core.MockContentRepository()) }
         TvApp(demoContainer, profileName = "Demo",
@@ -1053,6 +1105,11 @@ fun ProfileSetup() {
                 settingsReturnScreen = "mainSettings"
                 editingIndex = -1
                 screen = "settings"
+            }
+            SettingsItem("Profiles") {
+                message = ""
+                editingViewerIndex = -1
+                screen = "profiles"
             }
             SettingsItem("Privacy policy") {
                 privacyReturnScreen = "mainSettings"
@@ -1178,6 +1235,7 @@ fun ProfileSetup() {
                 Text("Channel search index: ${sessionChannelIndex?.size?.toString() ?: "Unavailable"}",
                     color = settingsMuted)
                 channelIndexNotice?.let { Text(it, color = Color(0xFFF3D5B3)) }
+                processedNotice?.let { Text(it, color = Color(0xFFF3D5B3)) }
                 Spacer(Modifier.height(24.dp))
                 ProfileField("Playlist name", processedName, !busy) { processedName = it }
                 if (message.startsWith("Could not save playlist name") || message.startsWith("Enter a playlist name"))
@@ -1273,7 +1331,7 @@ fun ProfileSetup() {
                 else {
                     Text("Choose a playlist", fontSize = 28.sp, color = Color.White)
                     visiblePlaylists.forEachIndexed { index, playlist ->
-                        Button(enabled = !busy, onClick = {
+                        ActionRow(enabled = !busy, onClick = {
                             when (playlist) {
                                 is PortalProfile -> { xtreamConnected = null; connect(playlist) }
                                 is XtreamPlaylist -> connectXtream(playlist)
@@ -1283,19 +1341,193 @@ fun ProfileSetup() {
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    if (visiblePlaylists.isEmpty()) {
-                        Button(enabled = !loadingProfiles, onClick = {
-                            playlistReturnScreen = "landing"
-                            screen = "protocol"
-                        }, modifier = Modifier.focusRequester(firstFocus)) { Text("Add playlist") }
-                    }
-                    Button(onClick = { settingsOrigin = "landing"; screen = "mainSettings" }) {
-                        Text("Settings")
-                    }
-                    Button(onClick = { activeViewer = null; screen = "viewerChooser" }) { Text("Switch profile") }
+                if (visiblePlaylists.isEmpty()) {
+                    ActionRow(enabled = !loadingProfiles, onClick = {
+                        playlistReturnScreen = "landing"
+                        screen = "protocol"
+                    }, modifier = Modifier.focusRequester(firstFocus)) { Text("Add playlist") }
+                }
+                ActionRow(onClick = { settingsOrigin = "landing"; screen = "mainSettings" }) {
+                    Text("Settings")
+                }
+                ActionRow(onClick = { activeViewer = null; screen = "viewerChooser" }) {
+                    Text("Switch profile")
                 }
                 if (message.isNotEmpty()) Text(message, color = settingsMuted)
+            }
+        }
+        "profiles" -> SettingsPanel("Profiles", modal = settingsOverHome || settingsOverDemo,
+            onDismiss = { screen = "mainSettings" }) {
+            Text("Viewer profiles", color = settingsBlue, fontSize = 18.sp)
+            Text("Delete a profile and the playlists that are private to it. " +
+                "Playlists available to everyone are kept.", color = settingsMuted)
+            if (loadingProfiles) TvInlineStatus("Loading profiles…", loading = true)
+            else if (viewerProfiles.isEmpty()) Text("No profiles available.", color = settingsMuted)
+            viewerProfiles.forEachIndexed { index, profile ->
+                val privateCount = playlists.count { it.ownerProfileId == profile.id }
+                val subtitle = buildList {
+                    if (activeViewer?.id == profile.id) add("Current profile")
+                    add(when (privateCount) {
+                        0 -> "No private playlists"
+                        1 -> "1 private playlist"
+                        else -> "$privateCount private playlists"
+                    })
+                }.joinToString(" · ")
+                SettingsItem(profile.name, subtitle = subtitle,
+                    modifier = if (index == 0) Modifier.focusRequester(firstFocus) else Modifier,
+                    enabled = !busy) {
+                    message = ""
+                    confirmingViewerDelete = false
+                    editingViewerIndex = index
+                    screen = "profile"
+                }
+            }
+            SettingsItem("Back to settings",
+                modifier = if (viewerProfiles.isEmpty()) Modifier.focusRequester(firstFocus) else Modifier) {
+                screen = "mainSettings"
+            }
+            if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
+        }
+        "profile" -> {
+            val editingViewer = viewerProfiles.getOrNull(editingViewerIndex)
+            SettingsPanel(editingViewer?.name ?: "Profile",
+                modal = settingsOverHome || settingsOverDemo,
+                onDismiss = {
+                    if (confirmingViewerDelete) confirmingViewerDelete = false
+                    else {
+                        editingViewerIndex = -1
+                        screen = "profiles"
+                    }
+                }) {
+                if (editingViewer == null) {
+                    Text("This profile is no longer available.", color = settingsMuted)
+                    SettingsItem("Back to profiles",
+                        modifier = Modifier.focusRequester(firstFocus)) {
+                        editingViewerIndex = -1
+                        screen = "profiles"
+                    }
+                } else {
+                    val privatePlaylists = playlists.filter { it.ownerProfileId == editingViewer.id }
+                    Text(if (activeViewer?.id == editingViewer.id) "Current profile" else "Viewer profile",
+                        color = settingsBlue, fontSize = 18.sp)
+                    Text(when (privatePlaylists.size) {
+                        0 -> "No private playlists"
+                        1 -> "1 private playlist"
+                        else -> "${privatePlaylists.size} private playlists"
+                    }, color = settingsMuted)
+                    Text("Playlists marked Everyone remain available to the other profiles.",
+                        color = settingsMuted)
+                    SettingsItem("Delete profile", enabled = !busy) {
+                        confirmingViewerDelete = true
+                        message = ""
+                    }
+                    SettingsItem("Back to profiles",
+                        modifier = Modifier.focusRequester(firstFocus), enabled = !busy) {
+                        editingViewerIndex = -1
+                        screen = "profiles"
+                    }
+                    if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
+                    if (confirmingViewerDelete) {
+                        val cancelFocus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) {
+                            withFrameNanos { }
+                            cancelFocus.requestFocus()
+                        }
+                        Dialog(onDismissRequest = {
+                            if (!busy) { confirmingViewerDelete = false; message = "" }
+                        }) {
+                            Column(Modifier.fillMaxWidth().background(settingsPanel).padding(28.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Text("Delete profile?", color = Color.White, fontSize = 26.sp)
+                                Text("Delete ${editingViewer.name}? " + when (privatePlaylists.size) {
+                                    0 -> "This profile has no private playlists. "
+                                    1 -> "Its private playlist and saved channel and catalogue data will be removed. "
+                                    else -> "Its ${privatePlaylists.size} private playlists and saved channel and catalogue data will be removed. "
+                                } + "Playlists available to everyone are kept. This cannot be undone.",
+                                    color = Color(0xFFF3D5B3))
+                                if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Button(enabled = !busy, onClick = {
+                                        busy = true
+                                        message = ""
+                                        scope.launch {
+                                            try {
+                                                val removedPlaylists = playlists.filter {
+                                                    it.ownerProfileId == editingViewer.id
+                                                }
+                                                val remainingPlaylists = playlists.filterNot {
+                                                    it.ownerProfileId == editingViewer.id
+                                                }
+                                                val remainingViewers = viewerProfiles.filterNot {
+                                                    it.id == editingViewer.id
+                                                }
+                                                withContext(Dispatchers.IO) {
+                                                    val selected = playlists.getOrNull(store.selectedIndex())
+                                                    val selectedIndex = selected?.let {
+                                                        remainingPlaylists.indexOf(it)
+                                                    } ?: -1
+                                                    store.save(remainingPlaylists,
+                                                        if (selectedIndex >= 0) selectedIndex else -1)
+                                                    viewerStore.save(remainingViewers)
+                                                    val remainingPortalKeys = remainingPlaylists
+                                                        .filterIsInstance<PortalProfile>()
+                                                        .map(::playlistStorageKey).toSet()
+                                                    removedPlaylists.forEach { removed ->
+                                                        when (removed) {
+                                                            is PortalProfile ->
+                                                                if (playlistStorageKey(removed) !in remainingPortalKeys) {
+                                                                    channelIndexStore.remove(removed)
+                                                                    categoryStore.remove(removed)
+                                                                }
+                                                            is XtreamPlaylist ->
+                                                                SqliteXtreamVodIndex.remove(context, removed)
+                                                        }
+                                                    }
+                                                }
+                                                val removedIds = removedPlaylists.map { it.id }.toSet()
+                                                val deletingCurrent = activeViewer?.id == editingViewer.id
+                                                if (deletingCurrent || selectedProfile?.id in removedIds) {
+                                                    selectedProfile = null
+                                                    sessionToken = null
+                                                    sessionApiHost = null
+                                                    sessionWatchdogSeconds = null
+                                                    sessionCategoryKinds = emptyMap()
+                                                    sessionVodCategories = null
+                                                    sessionChannelIndex = null
+                                                    reconnectProfile = null
+                                                }
+                                                if (deletingCurrent || xtreamConnected?.id in removedIds) {
+                                                    xtreamConnected = null
+                                                    xtreamRepository = null
+                                                    reconnectXtream = null
+                                                }
+                                                viewerProfiles = remainingViewers
+                                                playlists = remainingPlaylists
+                                                if (deletingCurrent) {
+                                                    activeViewer = null
+                                                    screen = "viewerChooser"
+                                                } else {
+                                                    editingViewerIndex = -1
+                                                    confirmingViewerDelete = false
+                                                    screen = "profiles"
+                                                    message = "Profile deleted."
+                                                }
+                                            } catch (_: Exception) {
+                                                message = "Could not delete this profile. Please retry."
+                                            } finally { busy = false }
+                                        }
+                                    }) { Text("Confirm delete") }
+                                    Button(enabled = !busy, onClick = {
+                                        confirmingViewerDelete = false
+                                        message = ""
+                                    }, modifier = Modifier.focusRequester(cancelFocus)) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         "settings" -> SettingsPanel(playlists.getOrNull(editingIndex)?.name ?: "Playlists",
@@ -1585,6 +1817,12 @@ fun ProfileSetup() {
                         scannedCategories, totalCategories)
                     if (progress == null) TvIndeterminateProgressBar() else TvProgressBar(progress)
                 }
+                // Keep validation and connection errors visible beside the form
+                // instead of below its scrolling fields.
+                if (screen != "protocol" && !busy && message.isNotEmpty()) {
+                    Spacer(Modifier.height(20.dp))
+                    Text(message, color = Color(0xFFF3D5B3), fontSize = 15.sp)
+                }
             }
             if (screen == "protocol") {
                 Column(Modifier.weight(1f).fillMaxHeight().background(settingsPanel).padding(32.dp),
@@ -1603,7 +1841,6 @@ fun ProfileSetup() {
                     ProfileField("Server URL", host, !busy, Modifier.focusRequester(firstFocus)) { host = it }
                     ProfileField("Username", xtreamUsername, !busy) { xtreamUsername = it }
                     ProfileField("Password", xtreamPassword, !busy, secret = true) { xtreamPassword = it }
-                    if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
                 }
                 Column(Modifier.weight(0.55f).fillMaxHeight().background(settingsBackground).padding(20.dp),
                     verticalArrangement = Arrangement.Center) {
@@ -1638,7 +1875,6 @@ fun ProfileSetup() {
                     ProfileField("Serial ID (optional)", serial, !busy) { serial = it }
                     ProfileField("Device ID 1 (optional)", deviceId, !busy) { deviceId = it }
                     ProfileField("Device ID 2 (optional)", deviceId2, !busy) { deviceId2 = it }
-                    if (message.isNotEmpty()) Text(message, color = Color(0xFFF3D5B3))
                 }
                 Column(Modifier.weight(0.55f).fillMaxHeight().background(settingsBackground).padding(20.dp),
                     verticalArrangement = Arrangement.Center) {
@@ -1663,6 +1899,7 @@ fun ProfileSetup() {
                     }
                     busy = true
                     processedCounts = null
+                    processedNotice = null
                     selectedProfile = candidate
                     sessionToken = null
                     sessionApiHost = null
@@ -1681,28 +1918,55 @@ fun ProfileSetup() {
                         var stage = "portal.verify"
                         try {
                             val verified = withContext(Dispatchers.IO) { stalkerProvider.verify(candidate) }
-                            stage = "playlist.scan"
-                            // First Add builds both indexes concurrently; an index
-                            // failure must not prevent the playlist from being saved.
-                            val (scan, channelIndex) = coroutineScope {
-                                val categories = async { scanAndStoreCategoryKinds(candidate, verified) }
-                                val channels = async { loadOrBuildChannelIndex(candidate, verified, force = true) }
-                                categories.await() to channels.await()
-                            }
-                            stage = "portal.counts"
-                            val counts = withContext(Dispatchers.IO) {
-                                portalCounts(candidate, verified, container)
-                            }
+                            // Save the verified login before the long preparation.
+                            // A timeout later must never discard a playlist that works.
                             stage = "profile.store.save"
                             val updated = playlists + candidate
                             withContext(Dispatchers.IO) { store.save(updated, updated.lastIndex) }
                             if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.d(PORTAL_TAG, "stage=$stage saved=true")
                             playlists = updated
-                            sessionCategoryKinds = scan.kinds
-                            sessionVodCategories = scan.categories
-                            sessionChannelIndex = channelIndex
                             installSession(verified)
+                            var prepNotice: String? = null
+                            stage = "playlist.scan"
+                            // First Add builds both indexes concurrently; an index
+                            // failure leaves the saved playlist usable.
+                            val (scan, channelIndex) = coroutineScope {
+                                val categories = async {
+                                    try {
+                                        scanAndStoreCategoryKinds(candidate, verified)
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (error: Exception) {
+                                        if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.w(PORTAL_TAG,
+                                            "stage=playlist.scan failure=${error.javaClass.simpleName}")
+                                        prepNotice = "Playlist saved, but categories could not be prepared."
+                                        null
+                                    }
+                                }
+                                val channels = async {
+                                    loadOrBuildChannelIndex(candidate, verified, force = true)
+                                }
+                                categories.await() to channels.await()
+                            }
+                            stage = "portal.counts"
+                            val counts = try {
+                                withContext(Dispatchers.IO) {
+                                    portalCounts(candidate, verified, container)
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                if (BuildConfig.DEBUG && DIAGNOSTIC_LOGGING) Log.w(PORTAL_TAG,
+                                    "stage=portal.counts failure=${error.javaClass.simpleName}")
+                                null
+                            }
+                            sessionCategoryKinds = scan?.kinds ?: emptyMap()
+                            sessionVodCategories = scan?.categories
+                            sessionChannelIndex = channelIndex
                             processedCounts = counts
+                            if (scan != null && !scan.complete && prepNotice == null)
+                                prepNotice = "Playlist saved. Category preparation will continue on the next connection."
+                            processedNotice = prepNotice
                             processedName = URI(candidate.host).host ?: "Stalker Portal"
                             serial = ""; deviceId = ""; deviceId2 = ""; host = ""; mac = ""
                             message = "Connection verified. Playlist saved securely."

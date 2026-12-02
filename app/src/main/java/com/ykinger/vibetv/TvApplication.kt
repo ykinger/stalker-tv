@@ -25,10 +25,19 @@ class AppContainer(private val connectedRepository: ContentRepository? = null) {
             .readTimeout(60, TimeUnit.SECONDS)
             .callTimeout(120, TimeUnit.SECONDS)
             .build()
+        // Category classification requests a first page for every VOD category.
+        // Some portals answer those pages slowly, so scans need a longer read
+        // timeout than ordinary navigation calls while still failing eventually.
+        private val sharedVodScanClient: OkHttpClient = sharedPortalClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
     }
     val portalClient: OkHttpClient get() = sharedPortalClient
     val handshakeClient: OkHttpClient get() = sharedHandshakeClient
     val channelIndexClient: OkHttpClient get() = sharedChannelIndexClient
+    val vodScanClient: OkHttpClient get() = sharedVodScanClient
     val repository: ContentRepository
         get() = requireNotNull(connectedRepository) { "No portal repository is connected." }
 }
